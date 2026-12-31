@@ -208,3 +208,51 @@ fn keepassxc_database_survives_ui_edits() {
     assert_eq!(rows.len(), 1, "keyvault does not see KeePassXC's entry");
     assert_eq!(rows[0].title, "KeePassXC 加的");
 }
+
+/// A database made with "新建数据库" (default settings: KDBX 4, AES-256, Argon2id) opens in
+/// KeePassXC, with a password and with password + generated key file, and KeePassXC's save of
+/// it opens in keyvault again.
+#[test]
+fn new_database_opens_in_keepassxc() {
+    let Some(cli) = cli() else {
+        eprintln!("KPXC_CLI not set: skipping the KeePassXC acceptance check");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for with_keyfile in [false, true] {
+        let db = dir.path().join(format!("新库-{with_keyfile}.kdbx"));
+        let kf = dir.path().join(format!("新库-{with_keyfile}.keyx"));
+        let kf_opt = with_keyfile.then_some(kf.as_path());
+        drop(Session::create(&db, PW, kf_opt).unwrap());
+
+        let dbs = db.to_string_lossy().into_owned();
+        let kfs = kf.to_string_lossy().into_owned();
+        let open = |cmd: &str, extra: &[&str]| {
+            let mut args = vec![cmd, "-q"];
+            if with_keyfile {
+                args.extend_from_slice(&["-k", kfs.as_str()]);
+            }
+            args.push(dbs.as_str());
+            args.extend_from_slice(extra);
+            run(&cli, &args, &format!("{PW}\n"))
+        };
+        let info = open("db-info", &[]);
+        assert!(info.contains("Argon2id"), "{info}");
+        let tree = open("ls", &[]);
+        for g in keyvault_core::DEFAULT_GROUPS {
+            assert!(
+                tree.lines().any(|l| l.trim() == format!("{g}/")),
+                "{g} missing:\n{tree}"
+            );
+        }
+        open("add", &["-u", "kpxc", "Git/KeePassXC 加的"]);
+
+        let mut s = Session::unlock(&db, PW, kf_opt).unwrap();
+        assert!(s.read_only_reason().is_none());
+        s.set_query("kpxc");
+        assert_eq!(s.entries().len(), 1);
+        if with_keyfile {
+            assert!(Session::unlock(&db, PW, None).is_err());
+        }
+    }
+}

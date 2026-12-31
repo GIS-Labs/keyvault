@@ -2827,11 +2827,14 @@ dependencies = [
  "chrono",
  "keyvault-core",
  "png",
+ "raw-window-handle",
+ "resvg",
  "rfd",
  "rust-argon2",
  "slint",
  "slint-build",
  "tempfile",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -2844,6 +2847,7 @@ dependencies = [
  "keepass",
  "quick-xml 0.42.0",
  "rand_core",
+ "rust-argon2",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.28",
@@ -4769,6 +4773,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]

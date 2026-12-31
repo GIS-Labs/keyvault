@@ -48,6 +48,7 @@ pub struct App {
     state: Shared,
     _disk_timer: Timer,
     _unlock_timer: Rc<Timer>,
+    tint: std::cell::Cell<bool>,
 }
 
 impl App {
@@ -78,6 +79,7 @@ impl App {
             state,
             _disk_timer: disk_timer,
             _unlock_timer: unlock_timer,
+            tint: std::cell::Cell::new(true),
         })
     }
 
@@ -100,8 +102,37 @@ impl App {
         Ok(())
     }
 
+    /// Whether [`App::run`] colours the title bar (on by default; the screenshot tool turns it
+    /// off for a before/after comparison).
+    pub fn set_title_bar_tint(&self, on: bool) {
+        self.tint.set(on);
+    }
+
+    /// Show the window and run the event loop until it is closed.
     pub fn run(&self) -> Result<(), slint::PlatformError> {
-        self.ui.run()
+        self.ui.show()?;
+        // The native window only exists once the event loop runs: apply the title bar colour
+        // from inside it, retrying for a moment until the window handle is there.
+        let tint_timer = Rc::new(Timer::default());
+        if self.tint.get() {
+            let ui = self.ui.as_weak();
+            let tries = std::cell::Cell::new(0u32);
+            let timer = Rc::downgrade(&tint_timer);
+            tint_timer.start(TimerMode::Repeated, Duration::from_millis(20), move || {
+                let done = ui.upgrade().is_some_and(|ui| tint_title_bar(&ui));
+                tries.set(tries.get() + 1);
+                if done || tries.get() >= 50 {
+                    if !done && std::env::var_os("KEYVAULT_DEBUG").is_some() {
+                        eprintln!("title bar colour not applied (no window handle or DWM refused)");
+                    }
+                    if let Some(t) = timer.upgrade() {
+                        t.stop();
+                    }
+                }
+            });
+        }
+        slint::run_event_loop()?;
+        self.ui.hide()
     }
 }
 
@@ -115,6 +146,74 @@ pub fn snapshot(ui: &AppWindow, path: &Path) -> Result<(), String> {
     let mut w = enc.write_header().map_err(|e| e.to_string())?;
     w.write_image_data(buf.as_bytes())
         .map_err(|e| e.to_string())
+}
+
+/// The new database file (".kdbx" added when no extension is given) and the key file path
+/// (default: the database path with ".keyx"). Errors are messages for the user.
+pub fn new_db_paths(db: &str, keyfile: &str) -> Result<(PathBuf, PathBuf), String> {
+    let db = db.trim();
+    if db.is_empty() {
+        return Err("请先选择新数据库的保存位置".into());
+    }
+    let mut db = PathBuf::from(db);
+    if db.extension().is_none() {
+        db.set_extension("kdbx");
+    }
+    let keyfile = keyfile.trim();
+    let keyfile = if keyfile.is_empty() {
+        db.with_extension("keyx")
+    } else {
+        PathBuf::from(keyfile)
+    };
+    Ok((db, keyfile))
+}
+
+/// Colour the system title bar like the window background (Windows 11; DWM attributes
+/// `DWMWA_CAPTION_COLOR` / `DWMWA_TEXT_COLOR`). The title bar stays the system's own, so
+/// dragging, double-click maximise, snap layouts and the shadow are unchanged. Older Windows
+/// versions reject the attributes and keep their default look; that is ignored on purpose.
+/// Returns whether Windows accepted the colours.
+pub fn tint_title_bar(ui: &AppWindow) -> bool {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+        };
+        /// COLORREF is 0x00BBGGRR.
+        const fn colorref(rgb: u32) -> u32 {
+            ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)
+        }
+        const CAPTION: u32 = colorref(0xf4f6f9); // Theme.bg
+        const TEXT: u32 = colorref(0x1f2937); // Theme.text
+        let handle = ui.window().window_handle();
+        let Ok(h) = handle.window_handle() else {
+            return false;
+        };
+        let RawWindowHandle::Win32(w) = h.as_raw() else {
+            return false;
+        };
+        let hwnd = w.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+        let mut ok = true;
+        for (attr, value) in [(DWMWA_CAPTION_COLOR, CAPTION), (DWMWA_TEXT_COLOR, TEXT)] {
+            // SAFETY: hwnd is this process's live window; the value is a 4-byte COLORREF.
+            let hr = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    attr as u32,
+                    (&value as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            };
+            ok &= hr >= 0;
+        }
+        ok
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ui;
+        false
+    }
 }
 
 fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
@@ -188,6 +287,140 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
                         show_main(&ui, &state);
                     }
                     Err(e) => ui.set_unlock_error(e.to_string().into()),
+                }
+            });
+        });
+    }
+
+    // ---- New database ----
+    {
+        let ui_w = ui.as_weak();
+        ui.on_new_database(move || {
+            let ui = ui_w.unwrap();
+            ui.set_c_path(SharedString::new());
+            ui.set_c_password(SharedString::new());
+            ui.set_c_confirm(SharedString::new());
+            ui.set_c_with_keyfile(false);
+            ui.set_c_keyfile_path(SharedString::new());
+            ui.set_c_error(SharedString::new());
+            ui.set_page(2);
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_c_cancel(move || {
+            let ui = ui_w.unwrap();
+            ui.set_c_password(SharedString::new());
+            ui.set_c_confirm(SharedString::new());
+            ui.set_page(0);
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_c_browse_db(move || {
+            let ui = ui_w.unwrap();
+            if let Some(p) = rfd::FileDialog::new()
+                .set_title("新数据库保存到")
+                .set_file_name("我的密码库.kdbx")
+                .add_filter("KeePass 数据库", &["kdbx"])
+                .save_file()
+            {
+                ui.set_c_path(p.display().to_string().into());
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_c_browse_keyfile(move || {
+            let ui = ui_w.unwrap();
+            let suggested = new_db_paths(&ui.get_c_path(), "")
+                .ok()
+                .and_then(|(db, _)| db.with_extension("keyx").file_name().map(|n| n.to_owned()));
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("密钥文件保存到")
+                .add_filter("KeePass 密钥文件", &["keyx"]);
+            if let Some(n) = suggested {
+                dlg = dlg.set_file_name(n.to_string_lossy());
+            }
+            if let Some(p) = dlg.save_file() {
+                ui.set_c_keyfile_path(p.display().to_string().into());
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let state = state.clone();
+        let timer = unlock_timer.clone();
+        ui.on_c_create(move || {
+            let ui = ui_w.unwrap();
+            if ui.get_c_busy() {
+                return;
+            }
+            let password = Zeroizing::new(ui.get_c_password().to_string());
+            let confirm = Zeroizing::new(ui.get_c_confirm().to_string());
+            let keyfile = if ui.get_c_with_keyfile() {
+                ui.get_c_keyfile_path().to_string()
+            } else {
+                String::new()
+            };
+            let (path, keyfile) = match new_db_paths(&ui.get_c_path(), &keyfile) {
+                Ok(p) => p,
+                Err(e) => {
+                    ui.set_c_error(e.into());
+                    return;
+                }
+            };
+            let keyfile = ui.get_c_with_keyfile().then_some(keyfile);
+            if password.is_empty() {
+                ui.set_c_error("请输入主密码".into());
+                return;
+            }
+            if *password != *confirm {
+                ui.set_c_error("两次输入的主密码不一致".into());
+                return;
+            }
+            ui.set_c_error(SharedString::new());
+            ui.set_c_busy(true);
+
+            // Key derivation and the verifying save take a moment: run them off the UI thread.
+            let (tx, rx) = mpsc::channel();
+            let (path2, keyfile2) = (path.clone(), keyfile.clone());
+            std::thread::spawn(move || {
+                let r = Session::create(&path2, &password, keyfile2.as_deref());
+                let _ = tx.send(r);
+            });
+            let ui_w = ui.as_weak();
+            let state = state.clone();
+            let timer2 = timer.clone();
+            timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
+                let Ok(r) = rx.try_recv() else { return };
+                timer2.stop();
+                let Some(ui) = ui_w.upgrade() else { return };
+                ui.set_c_busy(false);
+                match r {
+                    Ok(s) => {
+                        state.borrow_mut().session = Some(s);
+                        ui.set_c_password(SharedString::new());
+                        ui.set_c_confirm(SharedString::new());
+                        ui.set_db_path(path.display().to_string().into());
+                        ui.set_keyfile_path(
+                            keyfile
+                                .as_ref()
+                                .map(|k| k.display().to_string())
+                                .unwrap_or_default()
+                                .into(),
+                        );
+                        show_main(&ui, &state);
+                        let msg = match &keyfile {
+                            Some(k) => format!(
+                                "已创建数据库。请另外备份密钥文件 {}，丢了就打不开数据库",
+                                k.display()
+                            ),
+                            None => "已创建数据库".to_string(),
+                        };
+                        ui.set_status(msg.into());
+                    }
+                    Err(e) => ui.set_c_error(e.to_string().into()),
                 }
             });
         });
@@ -717,7 +950,6 @@ fn load_editor(ui: &AppWindow, st: &State) {
     ui.set_e_url(d.url.clone().into());
     ui.set_e_notes(d.notes.clone().into());
     ui.set_e_tags(join_tags(&d.tags).into());
-    ui.set_e_reveal(false);
     ui.set_e_error(SharedString::new());
     ui.set_e_advanced_open(false);
     refresh_edit_fields(ui, st);
@@ -816,5 +1048,22 @@ fn fmt_size(n: usize) -> String {
         format!("{:.1} KB", n as f64 / 1024.0)
     } else {
         format!("{:.1} MB", n as f64 / 1024.0 / 1024.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::new_db_paths;
+    use std::path::PathBuf;
+
+    #[test]
+    fn new_db_paths_add_extensions_and_default_keyfile() {
+        let (db, kf) = new_db_paths(r" D:\密码\我的库 ", "").unwrap();
+        assert_eq!(db, PathBuf::from(r"D:\密码\我的库.kdbx"));
+        assert_eq!(kf, PathBuf::from(r"D:\密码\我的库.keyx"));
+        let (db, kf) = new_db_paths(r"a.kdbx", r"E:\备份\k.keyx").unwrap();
+        assert_eq!(db, PathBuf::from("a.kdbx"));
+        assert_eq!(kf, PathBuf::from(r"E:\备份\k.keyx"));
+        assert!(new_db_paths("  ", "").is_err());
     }
 }

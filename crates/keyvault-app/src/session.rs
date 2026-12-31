@@ -166,6 +166,19 @@ impl Session {
         Ok(Self::new(Vault::open(path, password, keyfile)?))
     }
 
+    /// Create a new database (see [`keyvault_core::create_database`]) and open it.
+    pub fn create(
+        path: &Path,
+        password: &str,
+        new_keyfile: Option<&Path>,
+    ) -> Result<Self, VaultError> {
+        Ok(Self::new(keyvault_core::create_database(
+            path,
+            password,
+            new_keyfile,
+        )?))
+    }
+
     pub fn new(vault: Vault) -> Self {
         let group = vault.group_tree().id;
         Self {
