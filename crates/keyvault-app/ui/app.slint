@@ -1,7 +1,7 @@
 // keyvault main window. All data comes from Rust (src/ui.rs); this file only lays it out.
 // Icons are bundled SVGs (ui/icons), so nothing depends on symbol glyphs in system fonts.
 
-import { LineEdit, Button, TextEdit, CheckBox, ScrollView, ListView, ComboBox } from "std-widgets.slint";
+import { LineEdit, Button, TextEdit, CheckBox, ScrollView, ListView, ComboBox, SpinBox } from "std-widgets.slint";
 
 export struct GroupItem {
     name: string,
@@ -27,6 +27,8 @@ export struct FieldItem {
     value: string,
     protected: bool,
     revealed: bool,
+    // Has a copy button (not for a linked SSH key, which shows the key's title).
+    copyable: bool,
 }
 
 export struct AttachmentItem {
@@ -135,6 +137,21 @@ component FieldView inherits VerticalLayout {
         font-size: 14px;
         wrap: word-wrap;
         font-family: root.mono ? "Consolas" : "";
+    }
+}
+
+// A read-only field with a copy button (shown when there is a value).
+component CopyableField inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    callback copy;
+    spacing: 8px;
+    FieldView { label: root.label; value: root.value; horizontal-stretch: 1; }
+    if root.value != "": ActionButton {
+        icon: @image-url("icons/copy.svg");
+        height: 30px;
+        y: (parent.height - self.height) / 2;
+        clicked => { root.copy(); }
     }
 }
 
@@ -366,6 +383,8 @@ component UnlockPage inherits Rectangle {
     in property <string> error;
     in property <bool> busy;
     in property <string> format-note;
+    // Why the database was locked ("闲置 5 分钟，已自动锁定").
+    in property <string> note;
     callback browse-db;
     callback browse-keyfile;
     callback unlock;
@@ -382,6 +401,21 @@ component UnlockPage inherits Rectangle {
                     padding: 32px;
                     spacing: 18px;
                     PageHeader { subtitle: "打开并解锁密码库"; }
+                    if root.note != "": Rectangle {
+                        background: #eef3fe;
+                        border-radius: 8px;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            Image {
+                                source: @image-url("icons/lock.svg");
+                                width: 16px;
+                                height: 16px;
+                                colorize: Theme.accent;
+                            }
+                            Text { text: root.note; color: #23407a; font-size: 13px; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+                    }
                     VerticalLayout {
                         spacing: 6px;
                         Label { text: "数据库文件（.kdbx）"; }
@@ -590,6 +624,7 @@ export component AppWindow inherits Window {
     in property <string> unlock-error;
     in property <bool> unlocking;
     in property <string> format-note;
+    in property <string> lock-note;
     callback browse-db;
     callback browse-keyfile;
     callback unlock;
@@ -682,6 +717,33 @@ export component AppWindow inherits Window {
     in property <[string]> e-ssh-choices;
     in-out property <int> e-ssh-choice;
 
+    // Password generator dialog
+    in-out property <bool> gen-open: false;
+    // Opened from the editor: offers "使用这个密码".
+    in property <bool> gen-for-editor;
+    in property <string> gen-password;
+    in property <string> gen-strength;
+    in property <string> gen-error;
+    in-out property <int> gen-length: 20;
+    in-out property <bool> gen-lower: true;
+    in-out property <bool> gen-upper: true;
+    in-out property <bool> gen-digits: true;
+    in-out property <bool> gen-symbols: true;
+    in-out property <bool> gen-exclude-ambiguous: false;
+
+    // Settings dialog
+    in-out property <bool> settings-open: false;
+    in-out property <int> s-clip-seconds: 10;
+    in-out property <int> s-lock-minutes: 5;
+    in-out property <int> s-gen-length: 20;
+    in-out property <bool> s-gen-lower: true;
+    in-out property <bool> s-gen-upper: true;
+    in-out property <bool> s-gen-digits: true;
+    in-out property <bool> s-gen-symbols: true;
+    in-out property <bool> s-gen-exclude-ambiguous: false;
+    in property <string> s-path;
+    in property <string> s-error;
+
     // Non-empty when the database is opened read-only (KDBX 3.x), with the reason.
     in property <string> read-only-note;
     // External change banner: 0 = none, 1 = file modified, 2 = file missing
@@ -721,6 +783,17 @@ export component AppWindow inherits Window {
     callback confirm-ok;
     callback confirm-cancel;
     callback lock;
+    // Copy a value of the selected entry: 0 = username, 1 = password, 2 = URL,
+    // 3 = custom field `index`. Kept out of clipboard history and cleared after a delay.
+    callback copy-field(int, int);
+    callback open-generator(bool);
+    callback gen-regenerate;
+    callback gen-copy;
+    callback gen-use;
+    callback gen-close;
+    callback open-settings;
+    callback s-save;
+    callback s-cancel;
 
     if root.page == 0: UnlockPage {
         db-path <=> root.db-path;
@@ -729,6 +802,7 @@ export component AppWindow inherits Window {
         error: root.unlock-error;
         busy: root.unlocking;
         format-note: root.format-note;
+        note: root.lock-note;
         browse-db => { root.browse-db(); }
         browse-keyfile => { root.browse-keyfile(); }
         unlock => { root.unlock(); }
@@ -821,9 +895,24 @@ export component AppWindow inherits Window {
                     }
                 }
                 ActionButton {
-                    icon: @image-url("icons/lock.svg");
-                    text: "锁定";
-                    clicked => { root.lock(); }
+                    icon: @image-url("icons/dice.svg");
+                    text: "密码生成器";
+                    clicked => { root.open-generator(false); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton {
+                        icon: @image-url("icons/sliders.svg");
+                        text: "设置";
+                        horizontal-stretch: 1;
+                        clicked => { root.open-settings(); }
+                    }
+                    ActionButton {
+                        icon: @image-url("icons/lock.svg");
+                        text: "锁定";
+                        horizontal-stretch: 1;
+                        clicked => { root.lock(); }
+                    }
                 }
             }
         }
@@ -1107,7 +1196,11 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle { height: 1px; background: Theme.border; }
-                        if root.d-kind != 4 || root.d-username != "": FieldView { label: "用户名"; value: root.d-username; }
+                        if root.d-kind != 4 || root.d-username != "": CopyableField {
+                            label: "用户名";
+                            value: root.d-username;
+                            copy => { root.copy-field(0, 0); }
+                        }
                         if root.d-kind != 4 || root.d-password != "": VerticalLayout {
                             spacing: 4px;
                             Label { text: root.d-password-label; }
@@ -1122,11 +1215,17 @@ export component AppWindow inherits Window {
                                     wrap: word-wrap;
                                     horizontal-stretch: 1;
                                 }
-                                ActionButton {
+                                if root.d-password != "": ActionButton {
                                     icon: root.d-password-revealed ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
                                     text: root.d-password-revealed ? "隐藏" : "显示";
                                     height: 30px;
                                     clicked => { root.toggle-password(); }
+                                }
+                                if root.d-password != "": ActionButton {
+                                    icon: @image-url("icons/copy.svg");
+                                    text: "复制";
+                                    height: 30px;
+                                    clicked => { root.copy-field(1, 0); }
                                 }
                             }
                         }
@@ -1138,6 +1237,12 @@ export component AppWindow inherits Window {
                                 height: 30px;
                                 y: (parent.height - self.height) / 2;
                                 clicked => { root.toggle-field(f.index); }
+                            }
+                            if f.copyable && f.value != "": ActionButton {
+                                icon: @image-url("icons/copy.svg");
+                                height: 30px;
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.copy-field(3, f.index); }
                             }
                         }
                         if root.d-ssh-command != "": VerticalLayout {
@@ -1174,7 +1279,11 @@ export component AppWindow inherits Window {
                             agent-remove => { root.agent-remove(); }
                             set-add-at-open(on) => { root.set-add-at-open(on); }
                         }
-                        if (root.d-kind != 3 && root.d-kind != 4) || root.d-url != "": FieldView { label: "网址"; value: root.d-url; }
+                        if (root.d-kind != 3 && root.d-kind != 4) || root.d-url != "": CopyableField {
+                            label: "网址";
+                            value: root.d-url;
+                            copy => { root.copy-field(2, 0); }
+                        }
                         if root.d-kind != 4 || root.d-notes != "": FieldView { label: "备注"; value: root.d-notes; }
                         if root.d-tags != "": FieldView { label: "标签"; value: root.d-tags; }
                         if root.d-expires != "": VerticalLayout {
@@ -1274,6 +1383,11 @@ export component AppWindow inherits Window {
                                         height: 28px;
                                         clicked => { root.toggle-field(f.index); }
                                     }
+                                    if f.copyable && f.value != "": ActionButton {
+                                        icon: @image-url("icons/copy.svg");
+                                        height: 28px;
+                                        clicked => { root.copy-field(3, f.index); }
+                                    }
                                 }
                             }
                             VerticalLayout {
@@ -1332,7 +1446,15 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 spacing: 4px;
                                 Label { text: root.e-password-label; }
-                                PasswordField { text <=> root.e-password; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    PasswordField { text <=> root.e-password; }
+                                    if root.e-kind != 4: ActionButton {
+                                        icon: @image-url("icons/dice.svg");
+                                        text: "生成";
+                                        clicked => { root.open-generator(true); }
+                                    }
+                                }
                             }
                             for f in root.e-primary: VerticalLayout {
                                 spacing: 4px;
@@ -1593,6 +1715,174 @@ export component AppWindow inherits Window {
             }
         }
         init => { ssh-title-edit.focus(); }
+    }
+
+    // Password generator
+    if root.gen-open: Rectangle {
+        background: #0f172a66;
+        TouchArea { }
+        Card {
+            width: 480px;
+            height: gendlg.preferred-height;
+            gendlg := VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                Text { text: "密码生成器"; font-size: 16px; font-weight: 700; color: Theme.text; }
+                Rectangle {
+                    background: #f7f9fc;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    min-height: 52px;
+                    HorizontalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: root.gen-password;
+                            font-family: "Consolas";
+                            font-size: 16px;
+                            color: Theme.text;
+                            wrap: char-wrap;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        ActionButton {
+                            icon: @image-url("icons/refresh.svg");
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.gen-regenerate(); }
+                        }
+                    }
+                }
+                if root.gen-error != "": ErrorBox { text: root.gen-error; }
+                if root.gen-error == "": Label { text: root.gen-strength; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "长度"; vertical-alignment: center; color: Theme.text; font-size: 13px; }
+                    SpinBox {
+                        minimum: 4;
+                        maximum: 128;
+                        value <=> root.gen-length;
+                        edited => { root.gen-regenerate(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    CheckBox { text: "小写 a-z"; checked <=> root.gen-lower; toggled => { root.gen-regenerate(); } }
+                    CheckBox { text: "大写 A-Z"; checked <=> root.gen-upper; toggled => { root.gen-regenerate(); } }
+                    CheckBox { text: "数字 0-9"; checked <=> root.gen-digits; toggled => { root.gen-regenerate(); } }
+                    CheckBox { text: "符号 !@#"; checked <=> root.gen-symbols; toggled => { root.gen-regenerate(); } }
+                }
+                CheckBox {
+                    text: "不用容易看错的字符（0 O 1 l I |）";
+                    checked <=> root.gen-exclude-ambiguous;
+                    toggled => { root.gen-regenerate(); }
+                }
+                Text {
+                    text: "这里的选项只对这次有效；默认值在「设置」里改。";
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    ActionButton {
+                        has-icon: false;
+                        text: "关闭";
+                        clicked => { root.gen-close(); }
+                    }
+                    ActionButton {
+                        icon: @image-url("icons/copy.svg");
+                        text: "复制";
+                        enabled: root.gen-password != "";
+                        clicked => { root.gen-copy(); }
+                    }
+                    if root.gen-for-editor: ActionButton {
+                        icon: @image-url("icons/check.svg");
+                        text: "使用这个密码";
+                        kind: 1;
+                        enabled: root.gen-password != "";
+                        clicked => { root.gen-use(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Settings
+    if root.settings-open: Rectangle {
+        background: #0f172a66;
+        TouchArea { }
+        Card {
+            width: 500px;
+            height: setdlg.preferred-height;
+            setdlg := VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                Text { text: "设置"; font-size: 16px; font-weight: 700; color: Theme.text; }
+                SectionTitle { icon: @image-url("icons/copy.svg"); text: "剪贴板"; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "复制后自动清空（秒）"; vertical-alignment: center; color: Theme.text; font-size: 13px; width: 170px; }
+                    SpinBox { minimum: 5; maximum: 600; value <=> root.s-clip-seconds; }
+                }
+                Text {
+                    text: "从条目复制的内容不进 Win+V 剪贴板历史和云剪贴板；到时间后，如果剪贴板里还是它，就清空。";
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                SectionTitle { icon: @image-url("icons/lock.svg"); text: "自动锁定"; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "闲置多久后锁定（分钟）"; vertical-alignment: center; color: Theme.text; font-size: 13px; width: 170px; }
+                    SpinBox { minimum: 1; maximum: 240; value <=> root.s-lock-minutes; }
+                }
+                Text {
+                    text: "在 keyvault 窗口里没有键盘、鼠标点击或滚轮操作就算闲置。锁定时清掉界面上的内容和剪贴板里复制的密码；正在编辑的条目不会保存。";
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                SectionTitle { icon: @image-url("icons/dice.svg"); text: "密码生成器默认值"; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "长度"; vertical-alignment: center; color: Theme.text; font-size: 13px; width: 170px; }
+                    SpinBox { minimum: 4; maximum: 128; value <=> root.s-gen-length; }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    CheckBox { text: "小写 a-z"; checked <=> root.s-gen-lower; }
+                    CheckBox { text: "大写 A-Z"; checked <=> root.s-gen-upper; }
+                    CheckBox { text: "数字 0-9"; checked <=> root.s-gen-digits; }
+                    CheckBox { text: "符号 !@#"; checked <=> root.s-gen-symbols; }
+                }
+                CheckBox { text: "不用容易看错的字符（0 O 1 l I |）"; checked <=> root.s-gen-exclude-ambiguous; }
+                if root.s-error != "": ErrorBox { text: root.s-error; }
+                Text {
+                    text: root.s-path == "" ? "设置只在本次运行有效（找不到 APPDATA 目录）" : "保存在 " + root.s-path;
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: char-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    ActionButton {
+                        has-icon: false;
+                        text: "取消";
+                        clicked => { root.s-cancel(); }
+                    }
+                    ActionButton {
+                        icon: @image-url("icons/check.svg");
+                        text: "保存";
+                        kind: 1;
+                        clicked => { root.s-save(); }
+                    }
+                }
+            }
+        }
     }
 
     // Confirm dialog

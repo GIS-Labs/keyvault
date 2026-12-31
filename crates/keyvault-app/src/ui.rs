@@ -4,27 +4,32 @@
 //! Slint while the user has them revealed; otherwise the window gets a mask. Slint keeps its
 //! own copies of whatever is shown or typed (`SharedString`), which are outside our control.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDateTime, TimeZone};
 use keyvault_core::{DeleteOutcome, DiskState, EntryId, GroupId, VaultError, WRITE_FORMAT};
 use slint::{Color, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
+use crate::clipboard::{ClearOutcome, SecretClipboard, SystemClipboard};
+use crate::idle::IdleTracker;
 use crate::session::{
-    format_expiry_date, join_tags, AgentReport, EditTarget, EntryKind, Expiry, SaveOutcome,
-    Session, Template, FIELD_HOST, FIELD_PORT, FIELD_SSH_KEY,
+    format_expiry_date, join_tags, AgentReport, CopyField, EditTarget, EntryKind, Expiry,
+    SaveOutcome, Session, Template, FIELD_HOST, FIELD_PORT, FIELD_SSH_KEY,
 };
+use crate::settings::{GeneratorSettings, Settings};
 use crate::{AppWindow, AttachmentItem, EditField, EntryItem, FieldItem, GroupItem, HistoryItem};
 
 const MASK: &str = "••••••••";
 /// How often the database file is checked for changes by other programs.
 const DISK_POLL: Duration = Duration::from_secs(2);
+/// How often the idle time is checked for auto-lock.
+const IDLE_POLL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Confirm {
@@ -47,18 +52,53 @@ struct State {
 
 type Shared = Rc<RefCell<State>>;
 
+/// What outlives a lock: settings, the clipboard (with the secret to clear) and idle time.
+/// [`State`] is reset on every lock; this is not.
+struct Ctx {
+    settings: RefCell<Settings>,
+    settings_path: Option<PathBuf>,
+    clipboard: RefCell<SecretClipboard<SystemClipboard>>,
+    /// Clears the clipboard after the configured delay.
+    clip_timer: Timer,
+    idle: Cell<IdleTracker>,
+    /// The auto-lock was skipped because of unsaved changes (reported once per idle period).
+    lock_skipped: Cell<bool>,
+}
+
 /// The application window and its state.
 pub struct App {
     ui: AppWindow,
     state: Shared,
+    ctx: Rc<Ctx>,
     _disk_timer: Timer,
+    _idle_timer: Timer,
     _unlock_timer: Rc<Timer>,
-    tint: std::cell::Cell<bool>,
+    tint: Cell<bool>,
 }
 
 impl App {
+    /// The window with the user's settings (`%APPDATA%\keyvault\settings.toml`).
     pub fn new() -> Result<Self, slint::PlatformError> {
+        Self::with_settings_path(Settings::default_path())
+    }
+
+    /// The window with settings read from and saved to `path` (`None`: defaults, not saved).
+    /// The screenshot tool passes a temporary file so it never touches the user's settings.
+    pub fn with_settings_path(path: Option<PathBuf>) -> Result<Self, slint::PlatformError> {
         let ui = AppWindow::new()?;
+        let (settings, warning) = match &path {
+            Some(p) => Settings::load(p),
+            None => (Settings::default(), None),
+        };
+        ui.set_lock_note(warning.unwrap_or_default().into());
+        let ctx = Rc::new(Ctx {
+            settings: RefCell::new(settings),
+            settings_path: path,
+            clipboard: RefCell::new(SecretClipboard::new(SystemClipboard)),
+            clip_timer: Timer::default(),
+            idle: Cell::new(IdleTracker::new(Instant::now())),
+            lock_skipped: Cell::new(false),
+        });
         ui.set_format_note(
             format!(
                 "保存时写成 {WRITE_FORMAT} 格式，需要 KeePassXC 2.7 或更高版本才能打开。每次保存前会在数据库旁的 .keyvault-backups 里备份。"
@@ -67,7 +107,8 @@ impl App {
         );
         let state: Shared = Rc::new(RefCell::new(State::default()));
         let unlock_timer = Rc::new(Timer::default());
-        wire(&ui, &state, &unlock_timer);
+        wire(&ui, &state, &ctx, &unlock_timer);
+        watch_input(&ui, &ctx);
 
         let disk_timer = Timer::default();
         {
@@ -79,13 +120,32 @@ impl App {
                 }
             });
         }
+        let idle_timer = Timer::default();
+        {
+            let ui = ui.as_weak();
+            let state = state.clone();
+            let ctx = Rc::downgrade(&ctx);
+            idle_timer.start(TimerMode::Repeated, IDLE_POLL, move || {
+                if let (Some(ui), Some(ctx)) = (ui.upgrade(), ctx.upgrade()) {
+                    check_idle(&ui, &state, &ctx, Instant::now());
+                }
+            });
+        }
         Ok(Self {
             ui,
             state,
+            ctx,
             _disk_timer: disk_timer,
+            _idle_timer: idle_timer,
             _unlock_timer: unlock_timer,
-            tint: std::cell::Cell::new(true),
+            tint: Cell::new(true),
         })
+    }
+
+    /// Run the auto-lock check as if the clock read `now` (the screenshot tool uses this to
+    /// show the auto-lock without waiting for it).
+    pub fn check_idle_at(&self, now: Instant) {
+        check_idle(&self.ui, &self.state, &self.ctx, now);
     }
 
     pub fn window(&self) -> &AppWindow {
@@ -115,7 +175,7 @@ impl App {
     pub fn open_session(&self, s: Session) {
         self.state.borrow_mut().session = Some(s);
         self.ui.set_unlock_password(SharedString::new());
-        show_main(&self.ui, &self.state);
+        show_main(&self.ui, &self.state, &self.ctx);
     }
 
     /// Whether [`App::run`] colours the title bar (on by default; the screenshot tool turns it
@@ -148,10 +208,12 @@ impl App {
             });
         }
         slint::run_event_loop()?;
-        // Quitting: take the keys this session added out of the SSH agent.
+        // Quitting: take the keys this session added out of the SSH agent, and a copied
+        // secret off the clipboard.
         if let Some(s) = self.state.borrow_mut().session.as_mut() {
             s.unload_agent_keys();
         }
+        let _ = self.ctx.clipboard.borrow_mut().clear_if_ours();
         self.ui.hide()
     }
 }
@@ -236,7 +298,192 @@ pub fn tint_title_bar(ui: &AppWindow) -> bool {
     }
 }
 
-fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
+/// Every keyboard, mouse button, wheel, IME or touch event in the window counts as activity
+/// for auto-lock (pointer movement alone does not).
+fn watch_input(ui: &AppWindow, ctx: &Rc<Ctx>) {
+    use slint::winit_030::winit::event::WindowEvent;
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+    let ctx = Rc::downgrade(ctx);
+    ui.window().on_winit_window_event(move |_, event| {
+        let input = matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::Touch(_)
+        );
+        if input {
+            if let Some(ctx) = ctx.upgrade() {
+                touch(&ctx);
+            }
+        }
+        EventResult::Propagate
+    });
+}
+
+fn touch(ctx: &Ctx) {
+    let mut idle = ctx.idle.get();
+    idle.touch(Instant::now());
+    ctx.idle.set(idle);
+    ctx.lock_skipped.set(false);
+}
+
+/// Lock when the window has been idle for the configured time. Unsaved changes (a save that
+/// was refused because another program changed the file) would be lost, so then the lock is
+/// skipped and the user is told, as KeePassXC does when it cannot save before locking.
+fn check_idle(ui: &AppWindow, state: &Shared, ctx: &Ctx, now: Instant) {
+    let minutes = ctx.settings.borrow().auto_lock_minutes;
+    let timeout = Duration::from_secs(u64::from(minutes) * 60);
+    if !ctx.idle.get().due(now, timeout) {
+        return;
+    }
+    let mut st = state.borrow_mut();
+    let Some(s) = st.session.as_ref() else { return };
+    if s.unsaved() {
+        if !ctx.lock_skipped.replace(true) {
+            ui.set_status(
+                format!("已闲置 {minutes} 分钟，但还有没保存的修改，所以没有自动锁定：请重新加载或覆盖保存").into(),
+            );
+        }
+        return;
+    }
+    let editing = s.editor().is_some();
+    lock_now(ui, &mut st, ctx);
+    let mut note = format!("闲置 {minutes} 分钟，已自动锁定");
+    if editing {
+        note.push_str("；正在编辑的条目没有保存");
+    }
+    ui.set_lock_note(note.into());
+}
+
+/// Lock: remove this session's keys from the SSH agent, drop the session (its plaintext is
+/// zeroized), clear a copied secret from the clipboard and every text the window shows.
+fn lock_now(ui: &AppWindow, st: &mut State, ctx: &Ctx) {
+    if let Some(s) = st.session.as_mut() {
+        s.unload_agent_keys();
+    }
+    *st = State::default();
+    ctx.clip_timer.stop();
+    let _ = ctx.clipboard.borrow_mut().clear_if_ours();
+    close_editor(ui);
+    clear_main(ui);
+    ui.set_page(0);
+}
+
+/// Copy a secret: out of clipboard history, cleared after the configured delay.
+fn copy_secret(ui: &AppWindow, ctx: &Rc<Ctx>, text: &str, what: &str) {
+    if let Err(e) = ctx.clipboard.borrow_mut().copy_secret(text) {
+        ui.set_status(format!("复制失败：{e}").into());
+        return;
+    }
+    let secs = ctx.settings.borrow().clipboard_clear_seconds;
+    ui.set_status(format!("已复制{what}（不进剪贴板历史），{secs} 秒后清空剪贴板").into());
+    let ui_w = ui.as_weak();
+    let ctx_w: Weak<Ctx> = Rc::downgrade(ctx);
+    ctx.clip_timer.start(
+        TimerMode::SingleShot,
+        Duration::from_secs(u64::from(secs)),
+        move || {
+            let Some(ctx) = ctx_w.upgrade() else { return };
+            let r = ctx.clipboard.borrow_mut().clear_if_ours();
+            let Some(ui) = ui_w.upgrade() else { return };
+            match r {
+                Ok(ClearOutcome::Cleared) if ui.get_page() == 1 => {
+                    ui.set_status("已清空剪贴板".into())
+                }
+                Err(e) => ui.set_status(format!("没能清空剪贴板：{e}").into()),
+                _ => {}
+            }
+        },
+    );
+}
+
+/// Copy non-secret text (public key, command). It replaces a pending secret, so the clear
+/// timer has nothing left to do.
+fn copy_plain(ctx: &Ctx, text: &str) -> Result<(), String> {
+    ctx.clipboard.borrow_mut().copy_plain(text)?;
+    ctx.clip_timer.stop();
+    Ok(())
+}
+
+fn generator_options(ui: &AppWindow) -> keyvault_core::PasswordOptions {
+    keyvault_core::PasswordOptions {
+        length: ui.get_gen_length().max(0) as usize,
+        lowercase: ui.get_gen_lower(),
+        uppercase: ui.get_gen_upper(),
+        digits: ui.get_gen_digits(),
+        symbols: ui.get_gen_symbols(),
+        exclude_ambiguous: ui.get_gen_exclude_ambiguous(),
+    }
+}
+
+fn regenerate(ui: &AppWindow) {
+    let o = generator_options(ui);
+    match keyvault_core::generate_password(&o) {
+        Ok(p) => {
+            ui.set_gen_password(p.as_str().into());
+            ui.set_gen_error(SharedString::new());
+            ui.set_gen_strength(
+                format!(
+                    "强度：约 {:.0} 位（{} 种字符，{} 位长）",
+                    o.entropy_bits(),
+                    o.alphabet_size(),
+                    o.length
+                )
+                .into(),
+            );
+        }
+        Err(e) => {
+            ui.set_gen_password(SharedString::new());
+            ui.set_gen_error(e.to_string().into());
+        }
+    }
+}
+
+fn close_generator(ui: &AppWindow) {
+    ui.set_gen_open(false);
+    ui.set_gen_password(SharedString::new());
+}
+
+fn load_settings_form(ui: &AppWindow, ctx: &Ctx) {
+    let s = ctx.settings.borrow();
+    ui.set_s_clip_seconds(s.clipboard_clear_seconds as i32);
+    ui.set_s_lock_minutes(s.auto_lock_minutes as i32);
+    let g = &s.generator;
+    ui.set_s_gen_length(g.length as i32);
+    ui.set_s_gen_lower(g.lowercase);
+    ui.set_s_gen_upper(g.uppercase);
+    ui.set_s_gen_digits(g.digits);
+    ui.set_s_gen_symbols(g.symbols);
+    ui.set_s_gen_exclude_ambiguous(g.exclude_ambiguous);
+    ui.set_s_path(
+        ctx.settings_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_s_error(SharedString::new());
+}
+
+fn settings_from_form(ui: &AppWindow) -> Settings {
+    let n = |v: i32| v.max(0) as u32;
+    Settings {
+        clipboard_clear_seconds: n(ui.get_s_clip_seconds()),
+        auto_lock_minutes: n(ui.get_s_lock_minutes()),
+        generator: GeneratorSettings {
+            length: n(ui.get_s_gen_length()),
+            lowercase: ui.get_s_gen_lower(),
+            uppercase: ui.get_s_gen_upper(),
+            digits: ui.get_s_gen_digits(),
+            symbols: ui.get_s_gen_symbols(),
+            exclude_ambiguous: ui.get_s_gen_exclude_ambiguous(),
+        },
+    }
+}
+
+fn wire(ui: &AppWindow, state: &Shared, ctx: &Rc<Ctx>, unlock_timer: &Rc<Timer>) {
     // ---- Unlock page ----
     {
         let ui_w = ui.as_weak();
@@ -269,6 +516,7 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
     {
         let ui_w = ui.as_weak();
         let state = state.clone();
+        let ctx = ctx.clone();
         let timer = unlock_timer.clone();
         ui.on_unlock(move || {
             let ui = ui_w.unwrap();
@@ -300,6 +548,7 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
             });
             let ui_w = ui.as_weak();
             let state = state.clone();
+            let ctx = ctx.clone();
             let timer2 = timer.clone();
             timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
                 let Ok(r) = rx.try_recv() else { return };
@@ -310,7 +559,7 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
                     Ok((s, report)) => {
                         state.borrow_mut().session = Some(s);
                         ui.set_unlock_password(SharedString::new());
-                        show_main(&ui, &state);
+                        show_main(&ui, &state, &ctx);
                         ui.set_status(unlock_status(&state.borrow(), &report).into());
                     }
                     Err(e) => ui.set_unlock_error(e.to_string().into()),
@@ -377,6 +626,7 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
     {
         let ui_w = ui.as_weak();
         let state = state.clone();
+        let ctx = ctx.clone();
         let timer = unlock_timer.clone();
         ui.on_c_create(move || {
             let ui = ui_w.unwrap();
@@ -418,6 +668,7 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
             });
             let ui_w = ui.as_weak();
             let state = state.clone();
+            let ctx = ctx.clone();
             let timer2 = timer.clone();
             timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
                 let Ok(r) = rx.try_recv() else { return };
@@ -437,7 +688,7 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
                                 .unwrap_or_default()
                                 .into(),
                         );
-                        show_main(&ui, &state);
+                        show_main(&ui, &state, &ctx);
                         let msg = match &keyfile {
                             Some(k) => format!(
                                 "已创建数据库。请另外备份密钥文件 {}，丢了就打不开数据库",
@@ -573,6 +824,7 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
     {
         let ui_w = ui.as_weak();
         let state = state.clone();
+        let ctx = ctx.clone();
         ui.on_ssh_create(move || {
             let ui = ui_w.unwrap();
             let mut st = state.borrow_mut();
@@ -591,7 +843,7 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
             };
             ui.set_ssh_open(false);
             let mut parts = vec!["已新建 SSH 密钥".to_string()];
-            match copy_to_clipboard(&created.public_openssh) {
+            match copy_plain(&ctx, &created.public_openssh) {
                 Ok(()) => parts.push("公钥已复制到剪贴板".into()),
                 Err(e) => parts.push(format!("公钥没能复制：{e}")),
             }
@@ -613,12 +865,118 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
     }
     {
         let ui_w = ui.as_weak();
+        let ctx = ctx.clone();
         ui.on_copy_text(move |text| {
             let ui = ui_w.unwrap();
-            match copy_to_clipboard(&text) {
+            match copy_plain(&ctx, &text) {
                 Ok(()) => ui.set_status("已复制到剪贴板".into()),
                 Err(e) => ui.set_status(format!("复制失败：{e}").into()),
             }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let state = state.clone();
+        let ctx = ctx.clone();
+        ui.on_copy_field(move |which, index| {
+            let ui = ui_w.unwrap();
+            let field = match which {
+                0 => CopyField::Username,
+                1 => CopyField::Password,
+                2 => CopyField::Url,
+                _ => CopyField::Custom(index.max(0) as usize),
+            };
+            let value = state
+                .borrow()
+                .session
+                .as_ref()
+                .and_then(|s| s.copy_value(field));
+            if let Some((value, label)) = value {
+                copy_secret(&ui, &ctx, &value, &label);
+            }
+        });
+    }
+
+    // ---- Password generator ----
+    {
+        let ui_w = ui.as_weak();
+        let ctx = ctx.clone();
+        ui.on_open_generator(move |for_editor| {
+            let ui = ui_w.unwrap();
+            let o = ctx.settings.borrow().generator.options();
+            ui.set_gen_length(o.length as i32);
+            ui.set_gen_lower(o.lowercase);
+            ui.set_gen_upper(o.uppercase);
+            ui.set_gen_digits(o.digits);
+            ui.set_gen_symbols(o.symbols);
+            ui.set_gen_exclude_ambiguous(o.exclude_ambiguous);
+            ui.set_gen_for_editor(for_editor);
+            regenerate(&ui);
+            ui.set_gen_open(true);
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_gen_regenerate(move || regenerate(&ui_w.unwrap()));
+    }
+    {
+        let ui_w = ui.as_weak();
+        let ctx = ctx.clone();
+        ui.on_gen_copy(move || {
+            let ui = ui_w.unwrap();
+            let p = Zeroizing::new(ui.get_gen_password().to_string());
+            if !p.is_empty() {
+                copy_secret(&ui, &ctx, &p, "生成的密码");
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_gen_use(move || {
+            let ui = ui_w.unwrap();
+            if ui.get_editing() {
+                ui.set_e_password(ui.get_gen_password());
+                ui.set_status("已填入生成的密码，保存后生效".into());
+            }
+            close_generator(&ui);
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_gen_close(move || close_generator(&ui_w.unwrap()));
+    }
+
+    // ---- Settings ----
+    {
+        let ui_w = ui.as_weak();
+        let ctx = ctx.clone();
+        ui.on_open_settings(move || {
+            let ui = ui_w.unwrap();
+            load_settings_form(&ui, &ctx);
+            ui.set_settings_open(true);
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_s_cancel(move || ui_w.unwrap().set_settings_open(false));
+    }
+    {
+        let ui_w = ui.as_weak();
+        let ctx = ctx.clone();
+        ui.on_s_save(move || {
+            let ui = ui_w.unwrap();
+            let new = settings_from_form(&ui);
+            let r = match &ctx.settings_path {
+                Some(p) => new.save(p),
+                None => new.validate(),
+            };
+            if let Err(e) = r {
+                ui.set_s_error(e.into());
+                return;
+            }
+            *ctx.settings.borrow_mut() = new;
+            ui.set_settings_open(false);
+            ui.set_status("设置已保存".into());
         });
     }
     {
@@ -718,6 +1076,8 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
             reset_reveal(&mut st);
             close_editor(&ui);
             refresh_detail(&ui, &st);
+            // Drop a message about the draft ("已填入生成的密码…") that no longer applies.
+            ui.set_status(SharedString::new());
         });
     }
     {
@@ -935,6 +1295,7 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
     {
         let ui_w = ui.as_weak();
         let state = state.clone();
+        let ctx = ctx.clone();
         ui.on_lock(move || {
             let ui = ui_w.unwrap();
             let mut st = state.borrow_mut();
@@ -942,13 +1303,8 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
                 ui.set_status("还有没保存的修改：请先重新加载或覆盖保存，再锁定".into());
                 return;
             }
-            if let Some(s) = st.session.as_mut() {
-                s.unload_agent_keys();
-            }
-            *st = State::default();
-            close_editor(&ui);
-            clear_main(&ui);
-            ui.set_page(0);
+            lock_now(&ui, &mut st, &ctx);
+            ui.set_lock_note(SharedString::new());
         });
     }
 }
@@ -958,7 +1314,9 @@ fn reset_reveal(st: &mut State) {
     st.revealed_fields.clear();
 }
 
-fn show_main(ui: &AppWindow, state: &Shared) {
+fn show_main(ui: &AppWindow, state: &Shared, ctx: &Ctx) {
+    touch(ctx);
+    ui.set_lock_note(SharedString::new());
     let mut st = state.borrow_mut();
     let name = st
         .session
@@ -975,18 +1333,71 @@ fn show_main(ui: &AppWindow, state: &Shared) {
     refresh_banner(ui, &st);
 }
 
+/// Forget everything the main page showed (on lock). Slint keeps the last value of every
+/// property, so each text that could hold entry data is reset, dialogs included.
 fn clear_main(ui: &AppWindow) {
+    let empty = SharedString::new;
+    ui.set_db_name(empty());
     ui.set_groups(ModelRc::default());
     ui.set_entries(ModelRc::default());
+    ui.set_current_group(-1);
+    ui.set_current_entry(-1);
+    ui.set_search_text(empty());
+    ui.set_searching(false);
+    clear_detail(ui);
+    ui.set_advanced_open(false);
+    // Editor (close_editor clears the password and field lists).
+    ui.set_e_title(empty());
+    ui.set_e_username(empty());
+    ui.set_e_password(empty());
+    ui.set_e_url(empty());
+    ui.set_e_notes(empty());
+    ui.set_e_tags(empty());
+    ui.set_e_expiry(empty());
+    ui.set_e_ssh_choices(ModelRc::default());
+    ui.set_e_advanced_open(false);
+    // Dialogs.
+    ui.set_chooser_open(false);
+    ui.set_ssh_open(false);
+    ui.set_ssh_title(empty());
+    ui.set_ssh_comment(empty());
+    ui.set_ssh_error(empty());
+    close_generator(ui);
+    ui.set_settings_open(false);
+    ui.set_confirm(0);
+    ui.set_confirm_title(empty());
+    ui.set_confirm_text(empty());
+    ui.set_banner(0);
+    ui.set_read_only_note(empty());
+    ui.set_unsaved(false);
+    ui.set_status(empty());
+}
+
+/// Empty the detail card.
+fn clear_detail(ui: &AppWindow) {
+    let empty = SharedString::new;
     ui.set_has_entry(false);
-    ui.set_d_password(SharedString::new());
+    ui.set_d_title(empty());
+    ui.set_d_initial(empty());
+    ui.set_d_path(empty());
+    ui.set_d_username(empty());
+    ui.set_d_password(empty());
+    ui.set_d_password_revealed(false);
+    ui.set_d_url(empty());
+    ui.set_d_notes(empty());
+    ui.set_d_tags(empty());
+    ui.set_d_created(empty());
+    ui.set_d_modified(empty());
+    ui.set_d_expires(empty());
+    ui.set_d_expiry_text(empty());
+    ui.set_d_primary(ModelRc::default());
     ui.set_d_fields(ModelRc::default());
     ui.set_d_attachments(ModelRc::default());
     ui.set_d_history(ModelRc::default());
-    ui.set_banner(0);
-    ui.set_read_only_note(SharedString::new());
-    ui.set_unsaved(false);
-    ui.set_status(SharedString::new());
+    ui.set_d_ssh_command(empty());
+    ui.set_d_ssh_public(empty());
+    ui.set_d_ssh_fingerprint(empty());
+    ui.set_d_ssh_error(empty());
 }
 
 fn refresh_lists(ui: &AppWindow, st: &mut State) {
@@ -1039,11 +1450,7 @@ fn refresh_detail(ui: &AppWindow, st: &State) {
     let Some(s) = st.session.as_ref() else { return };
     ui.set_unsaved(s.unsaved());
     let Some(d) = detail else {
-        ui.set_has_entry(false);
-        ui.set_d_password(SharedString::new());
-        ui.set_d_fields(ModelRc::default());
-        ui.set_d_attachments(ModelRc::default());
-        ui.set_d_history(ModelRc::default());
+        clear_detail(ui);
         return;
     };
     ui.set_has_entry(true);
@@ -1078,7 +1485,8 @@ fn refresh_detail(ui: &AppWindow, st: &State) {
     let mut rest = Vec::new();
     for (i, f) in d.custom_fields.iter().enumerate() {
         let revealed = !f.protected || st.revealed_fields.contains(&i);
-        let value: SharedString = if f.key == FIELD_SSH_KEY && kind.is_primary_field(&f.key) {
+        let ssh_link = f.key == FIELD_SSH_KEY && kind.is_primary_field(&f.key);
+        let value: SharedString = if ssh_link {
             // A linked SSH key entry: show its title instead of the reference.
             s.resolve_link(&f.value)
                 .unwrap_or_else(|| f.value.to_string())
@@ -1094,6 +1502,7 @@ fn refresh_detail(ui: &AppWindow, st: &State) {
             value,
             protected: f.protected,
             revealed,
+            copyable: !ssh_link,
         };
         if kind.is_primary_field(&f.key) {
             primary.push(item);
@@ -1358,23 +1767,6 @@ fn default_key_comment() -> String {
         (false, true) => user,
         _ => "keyvault".into(),
     }
-}
-
-/// Put non-secret text (a public key, a command) on the clipboard.
-fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    // Another program may hold the clipboard for a moment: retry briefly.
-    let mut last = String::new();
-    for _ in 0..10 {
-        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())) {
-            Ok(()) => return Ok(()),
-            Err(arboard::Error::ClipboardOccupied) => {
-                last = "剪贴板正被其他程序占用，请稍后再试".into();
-            }
-            Err(e) => last = e.to_string(),
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Err(last)
 }
 
 fn initial(title: &str) -> String {
