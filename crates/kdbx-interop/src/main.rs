@@ -30,7 +30,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use keepass::config::{DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig};
 use keepass::db::fields;
 use keepass::{Database, DatabaseKey};
-use keyvault_core::{keyfile, make_key, Vault, VaultError};
+use keyvault_core::{keyfile, make_key, CustomField, EntryDraft, Vault, VaultError};
 
 /// A keepassxc-cli call that takes longer than this is treated as hung (CI must not stall).
 const CLI_TIMEOUT: Duration = Duration::from_secs(180);
@@ -345,6 +345,9 @@ fn attachment(db: &Database, title: &str, name: &str) -> Result<Vec<u8>> {
     Ok(a.data.get().clone())
 }
 
+/// `<HistoryMaxItems>` in the fixture.
+const HISTORY_MAX_ITEMS: usize = 10;
+
 struct Expect {
     gh_password: String,
     min_history: usize,
@@ -391,10 +394,11 @@ fn rs_verify(db: &Database, f: &Fixture, ex: &Expect) -> Result<Vec<String>> {
         .as_ref()
         .map(|h| h.get_entries().len())
         .unwrap_or(0);
+    // The fixture sets HistoryMaxItems = 10; both KeePassXC and keyvault trim to it.
     ensure!(
-        hist >= ex.min_history,
-        "history {hist} < {}",
-        ex.min_history
+        hist >= ex.min_history.min(HISTORY_MAX_ITEMS) && hist <= HISTORY_MAX_ITEMS,
+        "history {hist}, expected {}..={HISTORY_MAX_ITEMS}",
+        ex.min_history.min(HISTORY_MAX_ITEMS)
     );
     ensure!(
         attachment(db, T_GITHUB, "readme.txt")? == f.readme,
@@ -736,21 +740,28 @@ fn run_scenario(
             println!("[round {r}] after KeePassXC save ({ver}): {l}");
         }
 
-        // 3c. Rust edits and saves.
+        // 3c. Rust edits and saves, through the data model API the UI uses.
         let gh_id = find_entry(vault.db(), T_GITHUB)?.id();
-        let db = vault.db_mut();
-        db.entry_mut(gh_id).unwrap().edit_tracking(|e| {
-            e.set_protected(format!("rust-r{r}"), format!("rust value {r} 🦀"));
-            e.add_attachment(
-                format!("rust-r{r}.bin"),
-                keepass::db::Value::unprotected(rust_blob(r)),
-            );
-        });
-        let work = db.root().group_by_path(&["工作"]).unwrap().id();
-        db.group_mut(work).unwrap().add_entry().edit(|e| {
-            e.set_unprotected(fields::TITLE, format!("Rust 新条目 {r}"));
-            e.set_protected(fields::PASSWORD, format!("rust-pw-{r}"));
-        });
+        let mut draft = EntryDraft::from(&vault.entry(gh_id)?);
+        draft.custom_fields.push(CustomField::new(
+            format!("rust-r{r}"),
+            format!("rust value {r} 🦀"),
+            true,
+        ));
+        ensure!(
+            vault.update_entry(gh_id, &draft)?,
+            "update_entry saw no change"
+        );
+        vault.add_attachment(gh_id, &format!("rust-r{r}.bin"), rust_blob(r), false)?;
+        let work = vault.db().root().group_by_path(&["工作"]).unwrap().id();
+        vault.add_entry(
+            work,
+            &EntryDraft {
+                title: format!("Rust 新条目 {r}"),
+                password: format!("rust-pw-{r}").into(),
+                ..Default::default()
+            },
+        )?;
         let report = vault.save()?;
         ensure!(report.backup.is_some(), "no backup taken before save");
         ex.rust_rounds = r;

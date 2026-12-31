@@ -1,0 +1,46 @@
+# keyvault 开发约定
+
+自用密码管理工具：Rust + Slint，Windows 优先，数据格式是 KeePass KDBX。官方 KeePassXC 必须随时能打开 keyvault 写过的库。整个仓库都按安全相关代码对待。
+
+## 目录
+
+- `crates/keyvault-core`：数据层。解锁、安全保存、备份、外部修改检测、数据模型读写 API（`model.rs`）。
+- `crates/kdbx-interop`：KDBX 往返回归测试，和官方 KeePassXC（`keepassxc-cli`）互相读写校验。
+- 界面（Slint）从第 2 阶段起加在 `app/` 或新的 crate 里，只通过 `keyvault-core` 的公开 API 读写数据库。
+
+## 提交前必须通过
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --all-targets --workspace -- -D warnings
+cargo test --workspace
+```
+
+动了 `keyvault-core` 的读写、保存或模型代码，还要在本机跑一遍往返测试（需要 KeePassXC 的 `keepassxc-cli.exe`）：
+
+```powershell
+$env:KPXC_CLI = "C:\Program Files\KeePassXC\keepassxc-cli.exe"
+cargo run --release -p kdbx-interop -- $env:TEMP\kdbx-interop 3
+```
+
+CI（`.github/workflows/ci.yml`）每次都跑以上检查，并对最新官方 KeePassXC 跑往返测试，8 种加密组合必须全部通过。
+
+## 硬性规矩
+
+- 加密和文件格式只用 `keepass`（keepass-rs）和 `ssh-key`，不自创格式，不自己实现密码学。
+- `keepass` 在根 `Cargo.toml` 里用 `=` 锁定版本。升级必须单独提交，并通过往返测试。
+- 开发和测试只用临时生成的测试数据库和密钥文件，仓库里不放任何真实密码、私钥或令牌，不碰用户本机的真实数据库。`.gitignore` 已排除 `*.kdbx`、`*.key`、`*.keyx`。
+- 不擅自启动、停止或修改系统服务（例如 Windows 的 ssh-agent）；结束进程只按自己启动的 PID。
+- 明文（密码、密钥文件内容、附件）用 `Zeroizing` 持有；给界面的快照类型在 `Debug` 输出里隐去明文。
+
+## 数据层约定
+
+- 界面修改条目一律走 `Vault` 的模型方法（`update_entry`、`add_attachment`、`remove_attachment` 等）。它们会先把旧版本放进历史，再按库里的历史上限裁剪，和 KeePassXC 一致。直接改 `db_mut()` 会绕过这些。
+- 保存一律走 `Vault::save`。文件被其他程序改过时它返回 `VaultError::ExternalChange` / `FileMissing`，界面提示用户重新加载；只有用户明确确认覆盖时才调用 `save_overwrite`。
+- `VaultError` 的提示文字是中文，界面直接显示，新增错误也要写中文。
+- keepass-rs 只能写 KDBX 4.1，需要 KeePassXC 2.7 以上才能打开；这一点要在界面和 README 里说明。
+
+## 代码风格
+
+- 注释和文档注释用英文，面向用户的文字（错误提示、界面、README）用中文。
+- 提交信息用 Conventional Commits。

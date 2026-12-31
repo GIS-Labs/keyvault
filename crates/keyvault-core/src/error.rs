@@ -40,6 +40,18 @@ pub enum VaultError {
 
     #[error("数据库文件已被移动或删除")]
     FileMissing,
+
+    #[error("找不到这个分组，可能已被删除")]
+    GroupNotFound,
+
+    #[error("找不到这个条目，可能已被删除")]
+    EntryNotFound,
+
+    #[error("找不到附件「{0}」")]
+    AttachmentNotFound(String),
+
+    #[error("{0}")]
+    InvalidInput(String),
 }
 
 impl VaultError {

@@ -9,16 +9,22 @@
 //!   file, write a temporary file next to the database and atomically replace it ([`Vault::save`]);
 //! * detection of changes made by other programs (for example KeePassXC) so they are never
 //!   silently overwritten ([`Vault::disk_state`]);
-//! * rotating backups in `.keyvault-backups` next to the database ([`backup`]).
+//! * rotating backups in `.keyvault-backups` next to the database ([`backup`]);
+//! * a read/write API over groups, entries, custom fields, attachments and history that keeps
+//!   history like KeePassXC ([`model`]).
 
 pub mod backup;
 mod error;
 pub mod keyfile;
+pub mod model;
 mod vault;
 
 pub use backup::BackupPolicy;
 pub use error::VaultError;
 pub use keepass;
+pub use model::{
+    AttachmentInfo, CustomField, EntryDetail, EntryDraft, EntryId, EntrySummary, GroupId, GroupNode,
+};
 pub use vault::{make_key, DiskState, SaveReport, Vault};
 
 /// keepass-rs can only write KDBX 4.1. KeePassXC reads it from version 2.7 on.
