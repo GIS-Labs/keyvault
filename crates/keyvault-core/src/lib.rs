@@ -14,16 +14,19 @@
 //!   history like KeePassXC ([`model`]).
 
 pub mod backup;
+pub mod create;
 mod error;
 pub mod keyfile;
 pub mod model;
 mod vault;
 
 pub use backup::BackupPolicy;
+pub use create::{create_database, DEFAULT_GROUPS};
 pub use error::VaultError;
 pub use keepass;
 pub use model::{
-    AttachmentInfo, CustomField, EntryDetail, EntryDraft, EntryId, EntrySummary, GroupId, GroupNode,
+    AttachmentInfo, CustomField, DeleteOutcome, EntryDetail, EntryDraft, EntryId, EntrySummary,
+    GroupId, GroupNode,
 };
 pub use vault::{make_key, DiskState, SaveReport, Vault};
 
