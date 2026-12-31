@@ -190,7 +190,7 @@ impl Session {
         match &self.vault.db().config.version {
             DatabaseVersion::KDB4(_) => None,
             v => Some(format!(
-                "这个数据库是 {v} 格式，keyvault 只能查看、不能保存。要修改，请先用 KeePassXC 打开它，                 在「数据库设置 → 安全 → 加密设置」里把数据库格式改为 KDBX 4（或把密钥派生函数改为 Argon2），保存后再用 keyvault 打开。"
+                "这个数据库是 {v} 格式，keyvault 只能查看、不能保存。要修改，请先用 KeePassXC 打开它，在「数据库设置 → 安全 → 加密设置」里把数据库格式改为 KDBX 4（或把密钥派生函数改为 Argon2），保存后再用 keyvault 打开。"
             )),
         }
     }
@@ -688,6 +688,22 @@ mod tests {
             .unwrap()
             .count();
         assert!(backups >= 1);
+    }
+
+    #[test]
+    fn failed_reload_keeps_the_editor_and_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _, id) = fixture(dir.path());
+        s.select_entry(Some(id));
+        s.begin_edit().unwrap();
+        s.editor_mut().unwrap().set_title("还在编辑");
+        std::fs::remove_file(s.vault().path()).unwrap();
+        assert!(matches!(s.reload().unwrap_err(), VaultError::FileMissing));
+        // Nothing changed: the editor is still open (the UI keeps showing it) with its text.
+        assert_eq!(s.editor().unwrap().draft().title, "还在编辑");
+        assert_eq!(s.selected(), Some(id));
+        s.cancel_edit();
+        assert!(s.editor().is_none());
     }
 
     #[test]

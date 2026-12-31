@@ -512,10 +512,15 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
             let mut st = state.borrow_mut();
             let Some(s) = st.session.as_mut() else { return };
             match s.reload() {
-                Ok(()) => ui.set_status("已重新加载".into()),
+                Ok(()) => {
+                    ui.set_status("已重新加载".into());
+                    // The session dropped its editor; close the form to match.
+                    close_editor(&ui);
+                }
+                // A failed reload changes nothing: an open editor stays open in both the
+                // session and the window, so the user can still save or cancel it.
                 Err(e) => ui.set_status(format!("重新加载失败：{e}").into()),
             }
-            close_editor(&ui);
             reset_reveal(&mut st);
             refresh_lists(&ui, &mut st);
             refresh_detail(&ui, &st);

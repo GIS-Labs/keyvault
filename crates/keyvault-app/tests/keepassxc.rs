@@ -101,11 +101,7 @@ fn keepassxc_database_survives_ui_edits() {
             &xml.to_string_lossy(),
             &v3s,
         ],
-        &format!(
-            "{PW}
-{PW}
-"
-        ),
+        &format!("{PW}\n{PW}\n"),
     );
     let mut ro = Session::unlock(&v3, PW, None).unwrap();
     assert!(ro.read_only_reason().unwrap().contains("KDBX3.1"));
@@ -129,14 +125,7 @@ fn keepassxc_database_survives_ui_edits() {
         d.root_mut().edit(|g| g.name = "验收库".into());
         Vault::create(&db, d, make_key(Some(PW), None).unwrap()).unwrap();
     }
-    run(
-        &cli,
-        &["merge", "-q", "-s", &dbs, &v3s],
-        &format!(
-            "{PW}
-"
-        ),
-    );
+    run(&cli, &["merge", "-q", "-s", &dbs, &v3s], &format!("{PW}\n"));
     let ver = Database::get_version(&mut std::fs::File::open(&db).unwrap()).unwrap();
     assert!(
         matches!(ver, DatabaseVersion::KDB4(_)),

@@ -442,10 +442,7 @@ fn search_group(
             text(&e, fields::NOTES),
             e.tags.join(" "),
         ]
-        .join(
-            "
-",
-        )
+        .join("\n")
         .to_lowercase();
         if words.iter().all(|w| hay.contains(w.as_str())) {
             out.push(summary(&e, g.id()));
