@@ -55,7 +55,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $rel = gh api repos/keepassxreboot/keepassxc/releases/latest | ConvertFrom-Json
-          $asset = $rel.assets | Where-Object { $_.name -match '-Win64\.zip$' } | Select-Object -First 1
+          $asset = $rel.assets | Where-Object { $_.name -match '-(x64|Win64)\.zip$' } | Select-Object -First 1
           if (-not $asset) { throw "no x64 zip in release $($rel.tag_name)" }
           Write-Host "KeePassXC $($rel.tag_name): $($asset.name)"
           Invoke-WebRequest $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\kpxc.zip"
