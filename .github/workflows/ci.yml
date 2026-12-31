@@ -37,6 +37,25 @@ jobs:
       - name: cargo build
         run: cargo build --locked --workspace
 
+  app:
+    # The Windows build users download to try the UI (Actions run -> Artifacts).
+    name: Windows build (keyvault.exe)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: cargo build --release
+        run: cargo build --locked --release -p keyvault-app --bin keyvault
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keyvault-windows-x64
+          path: target/release/keyvault.exe
+          if-no-files-found: error
+
   interop:
     # Regression test: keyvault-core <-> latest official KeePassXC release, 8 crypto
     # combinations x 3 rounds of alternating saves. Must pass before any keepass-rs upgrade.
@@ -82,3 +101,6 @@ jobs:
         run: |
           target\release\kdbx-interop.exe "$env:RUNNER_TEMP\kdbx" 3
           if ($LASTEXITCODE -ne 0) { throw "kdbx-interop failed" }
+
+      - name: UI session vs KeePassXC (edit / new / delete, then KeePassXC reads)
+        run: cargo test --locked --release -p keyvault-app --test keepassxc -- --nocapture

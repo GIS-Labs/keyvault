@@ -9,10 +9,28 @@
 分阶段交付：数据层 → 界面 → 模板和 SSH → 安全基础 → 打包。
 
 - [x] 数据层（`crates/keyvault-core`）
-- [ ] 界面
+- [x] 界面（`crates/keyvault-app`，第 2 阶段）
 - [ ] 模板和 SSH
 - [ ] 安全基础
 - [ ] 打包
+
+## 界面（第 2 阶段）
+
+- 解锁：选择数据库，输入主密码，可选密钥文件（`.key` / `.keyx`）。主密码留空表示不用主密码，和 KeePassXC 一样。
+- 左侧分组树（含回收站），中间条目列表和搜索（标题、用户名、网址、备注、标签，不搜密码），右侧详情卡片。
+- 条目查看、编辑、新建、删除。删除先移到回收站；在回收站里再删才是永久删除。
+- 常用字段直接显示；自定义字段、附件、历史记录收在「高级」里。密码和受保护的字段默认隐藏，点「显示」才给界面。
+- 每次修改立即保存（走数据层的安全保存和备份）。文件被 KeePassXC 等程序改过时，顶部提示「重新加载」；如果你还有没保存的修改，可以选择覆盖保存（对方的版本先进备份）。
+- KDBX 3.1 的库（keepassxc-cli 和较老版本 KeePassXC 写出的格式）只能查看：keepass-rs 不能把 3.1 升级保存。界面会提示先在 KeePassXC 里把格式改为 KDBX 4。
+- 还没有：复制到剪贴板、自动锁定、密码生成器（第 4 阶段）；SSH 和模板（第 3 阶段）；附件的添加、删除和导出。
+
+运行：`cargo run --release -p keyvault-app`（可执行文件名 `keyvault.exe`，可以把数据库路径作为参数传入）。CI 每次构建都上传 `keyvault-windows-x64` 产物。
+
+界面截图（全部用临时生成的示例库）：
+
+```powershell
+cargo run -p keyvault-app --example screenshots -- $env:TEMP\keyvault-shots
+```
 
 ## 数据层做了什么
 
@@ -43,7 +61,13 @@ $env:KPXC_CLI = "C:\Program Files\KeePassXC\keepassxc-cli.exe"
 cargo run --release -p kdbx-interop -- $env:TEMP\kdbx-interop 3
 ```
 
-覆盖 AES-256 / ChaCha20 × Argon2d / Argon2id × 主密码 / 主密码+密钥文件，共 8 种组合，每种 3 轮“KeePassXC 改并保存 → keyvault 读、校验、改、保存 → KeePassXC 读并校验”。CI 每次都对最新官方 KeePassXC 跑一遍。
+和 KeePassXC 的界面层验收测试（KeePassXC 写出的库 → keyvault 编辑、新建、删除 → KeePassXC 打开校验 → KeePassXC 再改 → keyvault 读到）：
+
+```powershell
+cargo test -p keyvault-app --test keepassxc   # 没设 KPXC_CLI 时自动跳过
+```
+
+往返测试覆盖 AES-256 / ChaCha20 × Argon2d / Argon2id × 主密码 / 主密码+密钥文件，共 8 种组合，每种 3 轮“KeePassXC 改并保存 → keyvault 读、校验、改、保存 → KeePassXC 读并校验”。CI 每次都对最新官方 KeePassXC 跑一遍。
 
 ## 许可
 

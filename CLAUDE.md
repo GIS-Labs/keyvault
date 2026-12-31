@@ -6,7 +6,8 @@
 
 - `crates/keyvault-core`：数据层。解锁、安全保存、备份、外部修改检测、数据模型读写 API（`model.rs`）。
 - `crates/kdbx-interop`：KDBX 往返回归测试，和官方 KeePassXC（`keepassxc-cli`）互相读写校验。
-- 界面（Slint）从第 2 阶段起加在 `app/` 或新的 crate 里，只通过 `keyvault-core` 的公开 API 读写数据库。
+- `crates/keyvault-app`：界面（Slint，可执行文件 `keyvault`），只通过 `keyvault-core` 的公开 API 读写数据库。`session.rs` 是不依赖窗口的状态和逻辑（单元测试在这里），`ui.rs` 只负责把它渲染到 `ui/app.slint` 并转发操作；图标是 `ui/icons/` 里自带的 SVG，不用系统字体里的符号。`tests/keepassxc.rs` 是和 KeePassXC 的界面层验收测试（需要 `KPXC_CLI`），`examples/screenshots.rs` 用示例库生成界面截图。
+- 编辑条目时 `Editor` 必须持有条目的完整草稿：`update_entry` 会删掉草稿里没列出的自定义字段。
 
 ## 提交前必须通过
 

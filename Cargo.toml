@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/keyvault-core", "crates/kdbx-interop"]
+members = ["crates/keyvault-core", "crates/keyvault-app", "crates/kdbx-interop"]
 
 [workspace.package]
 version = "0.1.0"
