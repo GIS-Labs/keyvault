@@ -7,7 +7,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keyvault_app::session::Session;
 use keyvault_app::{snapshot, App, AppWindow};
@@ -19,6 +19,10 @@ use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
 use zeroize::Zeroizing;
 
 const PW: &str = "sample-only";
+
+/// The same wiping allocator as the `keyvault` binary, so the screenshots exercise it too.
+#[global_allocator]
+static ALLOC: keyvault_app::zalloc::ZeroizingAlloc = keyvault_app::zalloc::ZeroizingAlloc;
 
 fn entry(title: &str, user: &str, url: &str, notes: &str, fields: Vec<CustomField>) -> EntryDraft {
     EntryDraft {
@@ -229,6 +233,26 @@ fn capture_frame(ui: &AppWindow, path: &Path) {
 #[cfg(not(windows))]
 fn capture_frame(_: &AppWindow, _: &Path) {}
 
+/// Post a mouse click to the window (an empty spot of the sidebar), as the user would do it:
+/// it reaches the window through the normal message queue, like real input.
+#[cfg(windows)]
+fn post_click(ui: &AppWindow) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+    let handle = ui.window().window_handle();
+    let h = handle.window_handle().unwrap();
+    let RawWindowHandle::Win32(w) = h.as_raw() else {
+        return;
+    };
+    let hwnd = w.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let pos = (600isize << 16) | 120; // x = 120, y = 600 (client pixels)
+                                      // SAFETY: posting plain mouse messages to our own window.
+    unsafe {
+        PostMessageW(hwnd, WM_LBUTTONDOWN, 1, pos);
+        PostMessageW(hwnd, WM_LBUTTONUP, 0, pos);
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let out = PathBuf::from(args.next().unwrap_or_else(|| "screenshots".into()));
@@ -241,7 +265,8 @@ fn main() {
     sample_db(&db);
     let new_db = dir.path().join("新建的库.kdbx");
 
-    let app = Rc::new(App::new().unwrap());
+    // Settings in the temp directory: the user's own settings file is never read or written.
+    let app = Rc::new(App::with_settings_path(Some(dir.path().join("settings.toml"))).unwrap());
     app.set_title_bar_tint(tint);
     let ui = app.window().clone_strong();
     ui.window().set_size(LogicalSize::new(1180.0, 760.0));
@@ -382,6 +407,79 @@ fn main() {
             shot("16-server-edit.png"),
             Box::new(|_, ui, _| ui.invoke_save_edit()),
             shot("17-server.png"),
+            // ---- Security basics: generator, settings, auto-lock ----
+            Box::new(|_, ui, _| {
+                ui.invoke_new_from(1);
+                ui.set_e_title("示例网站".into());
+                ui.invoke_open_generator(true);
+            }),
+            shot("18-generator.png"),
+            Box::new(|_, ui, _| {
+                ui.set_gen_symbols(false);
+                ui.set_gen_exclude_ambiguous(true);
+                ui.set_gen_length(16);
+                ui.invoke_gen_regenerate();
+            }),
+            shot("19-generator-options.png"),
+            Box::new(|_, ui, _| {
+                ui.invoke_gen_use();
+                ui.invoke_cancel_edit();
+                ui.invoke_select_group(1);
+                ui.invoke_select_entry(0);
+            }),
+            shot("20-copy-buttons.png"),
+            Box::new(|_, ui, _| ui.invoke_open_settings()),
+            shot("21-settings.png"),
+            Box::new(|_, ui, _| {
+                ui.invoke_s_cancel();
+                #[cfg(windows)]
+                post_click(ui);
+            }),
+            #[cfg(windows)]
+            Box::new(|app, ui, _| {
+                // The click (one step, ~1 s, ago) reset the idle time: 292 s from now the
+                // window is not idle for the 5 minute default yet. Without the click it would
+                // be, as the session was opened about a dozen steps (> 8 s) earlier.
+                app.check_idle_at(Instant::now() + Duration::from_secs(292));
+                assert_eq!(
+                    ui.get_page(),
+                    1,
+                    "input in the window did not reset the idle time"
+                );
+                println!("auto-lock: input in the window restarts the countdown");
+            }),
+            Box::new(|app, ui, _| {
+                // Open the editor and the generator, then let the auto-lock fire as if the
+                // window had been idle for six minutes.
+                ui.invoke_edit_entry();
+                ui.invoke_open_generator(true);
+                app.check_idle_at(Instant::now() + Duration::from_secs(6 * 60));
+                // Nothing the main page showed may be left in the window.
+                assert_eq!(ui.get_page(), 0);
+                for (name, v) in [
+                    ("d-title", ui.get_d_title()),
+                    ("d-username", ui.get_d_username()),
+                    ("d-password", ui.get_d_password()),
+                    ("d-url", ui.get_d_url()),
+                    ("d-notes", ui.get_d_notes()),
+                    ("e-title", ui.get_e_title()),
+                    ("e-password", ui.get_e_password()),
+                    ("e-notes", ui.get_e_notes()),
+                    ("gen-password", ui.get_gen_password()),
+                    ("search-text", ui.get_search_text()),
+                    ("db-name", ui.get_db_name()),
+                ] {
+                    assert!(v.is_empty(), "{name} still holds text after the auto-lock");
+                }
+                use slint::Model;
+                assert_eq!(ui.get_entries().row_count(), 0);
+                assert_eq!(ui.get_groups().row_count(), 0);
+                assert_eq!(ui.get_d_fields().row_count(), 0);
+                assert_eq!(ui.get_d_primary().row_count(), 0);
+                assert!(!ui.get_gen_open() && !ui.get_editing());
+                println!("auto-lock: window cleared");
+            }),
+            shot("22-auto-locked.png"),
         ]
     };
 

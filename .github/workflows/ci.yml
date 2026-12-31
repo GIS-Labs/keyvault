@@ -33,6 +33,10 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --locked --workspace
+      - name: Real Windows clipboard (secret copies stay out of history, then cleared)
+        env:
+          KEYVAULT_CLIPBOARD_TEST: "1"
+        run: cargo test --locked -p keyvault-app --test clipboard -- --nocapture
 
       - name: cargo build
         run: cargo build --locked --workspace

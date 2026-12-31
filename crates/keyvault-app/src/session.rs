@@ -238,6 +238,32 @@ pub struct SshKeyCreated {
     pub agent: Option<Result<(), AgentError>>,
 }
 
+/// A value of the selected entry that can be copied to the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyField {
+    Username,
+    Password,
+    Url,
+    /// Index into the entry's custom fields.
+    Custom(usize),
+}
+
+impl CopyField {
+    /// Name for the status bar ("已复制密码").
+    pub fn label(self, kind: EntryKind) -> String {
+        match self {
+            CopyField::Username => "用户名".into(),
+            CopyField::Password => match kind {
+                EntryKind::Template(Template::GitToken) => "令牌".into(),
+                EntryKind::SshKey => "私钥口令".into(),
+                _ => "密码".into(),
+            },
+            CopyField::Url => "网址".into(),
+            CopyField::Custom(_) => "字段".into(),
+        }
+    }
+}
+
 /// A group in the flattened tree shown in the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupRow {
@@ -640,6 +666,23 @@ impl Session {
 
     pub fn selected_detail(&self) -> Option<EntryDetail> {
         self.selected.and_then(|id| self.vault.entry(id).ok())
+    }
+
+    /// The value to copy for `field` of the selected entry (`None` when there is no entry,
+    /// no such field, or the value is empty), with the custom field's name for the status bar.
+    pub fn copy_value(&self, field: CopyField) -> Option<(Zeroizing<String>, String)> {
+        let d = self.selected_detail()?;
+        let kind = EntryKind::of(&d);
+        let (value, label) = match field {
+            CopyField::Username => (Zeroizing::new(d.username.clone()), field.label(kind)),
+            CopyField::Password => (d.password.clone(), field.label(kind)),
+            CopyField::Url => (Zeroizing::new(d.url.clone()), field.label(kind)),
+            CopyField::Custom(i) => {
+                let f = d.custom_fields.get(i)?;
+                (f.value.clone(), format!("「{}」", f.key))
+            }
+        };
+        (!value.is_empty()).then_some((value, label))
     }
 
     pub fn selected_history(&self) -> Vec<EntryDetail> {
@@ -1566,6 +1609,35 @@ mod tests {
         s.commit_edit().unwrap();
         let d = reopen(&s).entry(id).unwrap();
         assert!(d.custom_fields.iter().all(|f| f.key != FIELD_SSH_KEY));
+    }
+
+    #[test]
+    fn copy_values_of_the_selected_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _, id) = fixture(dir.path());
+        assert!(
+            s.copy_value(CopyField::Password).is_none(),
+            "nothing selected"
+        );
+        s.select_entry(Some(id));
+        let (v, label) = s.copy_value(CopyField::Password).unwrap();
+        assert_eq!((v.as_str(), label.as_str()), ("v1", "密码"));
+        let (v, _) = s.copy_value(CopyField::Username).unwrap();
+        assert_eq!(v.as_str(), "gis-bot");
+        let (v, _) = s.copy_value(CopyField::Url).unwrap();
+        assert_eq!(v.as_str(), "https://github.com");
+        // Custom fields are sorted by key: 令牌 first.
+        let (v, label) = s.copy_value(CopyField::Custom(0)).unwrap();
+        assert_eq!((v.as_str(), label.as_str()), ("ghp_secret", "「令牌」"));
+        assert!(s.copy_value(CopyField::Custom(9)).is_none());
+
+        s.begin_edit().unwrap();
+        s.editor_mut().unwrap().set_url("");
+        s.commit_edit().unwrap();
+        assert!(
+            s.copy_value(CopyField::Url).is_none(),
+            "empty values are not copied"
+        );
     }
 
     #[test]
