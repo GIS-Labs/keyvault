@@ -1,0 +1,21 @@
+[package]
+name = "keyvault-core"
+description = "keyvault data layer: open, unlock and safely save KDBX databases"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+keepass.workspace = true
+chrono.workspace = true
+hex.workspace = true
+quick-xml.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rand_core.workspace = true

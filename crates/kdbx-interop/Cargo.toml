@@ -1,0 +1,17 @@
+[package]
+name = "kdbx-interop"
+description = "Round-trip regression test: keyvault-core <-> official KeePassXC (keepassxc-cli)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+keyvault-core = { path = "../keyvault-core" }
+anyhow.workspace = true
+keepass.workspace = true
+rand_core.workspace = true
+similar.workspace = true
+ssh-key.workspace = true
+argon2 = { package = "rust-argon2", version = "3" }

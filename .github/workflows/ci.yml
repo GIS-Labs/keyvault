@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    name: fmt / clippy / test
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: cargo fmt
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --locked --workspace
+
+  interop:
+    # Regression test: keyvault-core <-> latest official KeePassXC release, 8 crypto
+    # combinations x 3 rounds of alternating saves. Must pass before any keepass-rs upgrade.
+    name: KDBX round trip vs official KeePassXC
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: cargo build
+        run: cargo build --locked --release -p kdbx-interop
+
+      - name: Download latest official KeePassXC (portable zip)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $rel = gh api repos/keepassxreboot/keepassxc/releases/latest | ConvertFrom-Json
+          $asset = $rel.assets | Where-Object { $_.name -match '-Win64\.zip$' } | Select-Object -First 1
+          if (-not $asset) { throw "no Win64 zip in release $($rel.tag_name)" }
+          Write-Host "KeePassXC $($rel.tag_name): $($asset.name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\kpxc.zip"
+          Expand-Archive "$env:RUNNER_TEMP\kpxc.zip" "$env:RUNNER_TEMP\kpxc"
+          $cli = Get-ChildItem "$env:RUNNER_TEMP\kpxc" -Recurse -Filter keepassxc-cli.exe | Select-Object -First 1
+          if (-not $cli) { throw "keepassxc-cli.exe not found in zip" }
+          "KPXC_CLI=$($cli.FullName)" >> $env:GITHUB_ENV
+
+      - name: keepassxc-cli starts (60 s limit)
+        shell: pwsh
+        run: |
+          $out = "$env:RUNNER_TEMP\kpxc-version.txt"
+          $p = Start-Process $env:KPXC_CLI -ArgumentList '--version' -NoNewWindow -PassThru `
+            -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "keepassxc-cli --version hung" }
+          Get-Content $out, "$out.err"
+          if ($p.ExitCode -ne 0) { throw "keepassxc-cli exited with $($p.ExitCode)" }
+
+      - name: Round trip
+        shell: pwsh
+        run: |
+          target\release\kdbx-interop.exe "$env:RUNNER_TEMP\kdbx" 3
+          if ($LASTEXITCODE -ne 0) { throw "kdbx-interop failed" }

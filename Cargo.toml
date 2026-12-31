@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/keyvault-core", "crates/kdbx-interop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1"
+# Pinned exactly: keepass-rs is 0.x and its API changes between minor releases.
+# Every upgrade must pass the KeePassXC round-trip test (crates/kdbx-interop).
+keepass = { version = "=0.18.14", features = ["save_kdbx4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+hex = "0.4"
+quick-xml = "0.42"
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+similar = "2"
+ssh-key = { version = "0.6", features = ["ed25519", "rand_core", "std", "alloc"] }
+tempfile = "3"
+thiserror = "2"
+zeroize = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,25 @@
+//! keyvault data layer.
+//!
+//! Encryption and the KDBX file format are delegated to [`keepass`] (keepass-rs, pinned).
+//! This crate adds what a desktop password manager needs around it:
+//!
+//! * unlocking with a master password and/or a key file, including the `.keyx` (XML v2)
+//!   checksum check that keepass-rs skips ([`keyfile`]);
+//! * safe saving: serialize, decrypt the result again to verify it, back up the current
+//!   file, write a temporary file next to the database and atomically replace it ([`Vault::save`]);
+//! * detection of changes made by other programs (for example KeePassXC) so they are never
+//!   silently overwritten ([`Vault::disk_state`]);
+//! * rotating backups in `.keyvault-backups` next to the database ([`backup`]).
+
+pub mod backup;
+mod error;
+pub mod keyfile;
+mod vault;
+
+pub use backup::BackupPolicy;
+pub use error::VaultError;
+pub use keepass;
+pub use vault::{make_key, DiskState, SaveReport, Vault};
+
+/// keepass-rs can only write KDBX 4.1. KeePassXC reads it from version 2.7 on.
+pub const WRITE_FORMAT: &str = "KDBX 4.1";
