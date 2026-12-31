@@ -15,8 +15,11 @@ chrono.workspace = true
 hex.workspace = true
 quick-xml.workspace = true
 sha2.workspace = true
+ssh-encoding.workspace = true
+ssh-key.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

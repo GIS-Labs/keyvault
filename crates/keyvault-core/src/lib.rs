@@ -11,13 +11,17 @@
 //!   silently overwritten ([`Vault::disk_state`]);
 //! * rotating backups in `.keyvault-backups` next to the database ([`backup`]);
 //! * a read/write API over groups, entries, custom fields, attachments and history that keeps
-//!   history like KeePassXC ([`model`]).
+//!   history like KeePassXC ([`model`]);
+//! * SSH keys stored in entries the KeePassXC way, with `KeeAgent.settings` ([`ssh`]), and a
+//!   client for the Windows OpenSSH agent ([`agent`]).
 
+pub mod agent;
 pub mod backup;
 pub mod create;
 mod error;
 pub mod keyfile;
 pub mod model;
+pub mod ssh;
 mod vault;
 
 pub use backup::BackupPolicy;
@@ -25,9 +29,10 @@ pub use create::{create_database, DEFAULT_GROUPS};
 pub use error::VaultError;
 pub use keepass;
 pub use model::{
-    AttachmentInfo, CustomField, DeleteOutcome, EntryDetail, EntryDraft, EntryId, EntrySummary,
-    GroupId, GroupNode,
+    parse_reference, title_reference, AttachmentInfo, CustomField, DeleteOutcome, EntryDetail,
+    EntryDraft, EntryId, EntrySummary, GroupId, GroupNode, TEMPLATE_KEY,
 };
+pub use ssh_key;
 pub use vault::{make_key, DiskState, SaveReport, Vault};
 
 /// keepass-rs can only write KDBX 4.1. KeePassXC reads it from version 2.7 on.

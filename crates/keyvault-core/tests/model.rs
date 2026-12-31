@@ -37,6 +37,7 @@ fn draft(title: &str, password: &str) -> EntryDraft {
             CustomField::new("权限范围", "repo, workflow", false),
             CustomField::new("令牌", "ghp_secret", true),
         ],
+        ..EntryDraft::default()
     }
 }
 

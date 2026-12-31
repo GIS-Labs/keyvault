@@ -21,9 +21,13 @@ quick-xml = "0.42"
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
 similar = "2"
-ssh-key = { version = "0.6", features = ["ed25519", "rand_core", "std", "alloc"] }
+# "encryption" lets keys with a passphrase (entry password, as in KeePassXC) be decrypted.
+ssh-key = { version = "0.6", features = ["ed25519", "rand_core", "std", "alloc", "encryption"] }
+# Wire encoding of the ssh-key crate (same family), for agent requests.
+ssh-encoding = { version = "0.2", features = ["alloc"] }
 tempfile = "3"
 thiserror = "2"
+uuid = "1"
 zeroize = "1"
 
 [profile.release]
