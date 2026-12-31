@@ -13,12 +13,14 @@
 //! * a read/write API over groups, entries, custom fields, attachments and history that keeps
 //!   history like KeePassXC ([`model`]);
 //! * SSH keys stored in entries the KeePassXC way, with `KeeAgent.settings` ([`ssh`]), and a
-//!   client for the Windows OpenSSH agent ([`agent`]).
+//!   client for the Windows OpenSSH agent ([`agent`]);
+//! * a password generator on the operating system's CSPRNG ([`generator`]).
 
 pub mod agent;
 pub mod backup;
 pub mod create;
 mod error;
+pub mod generator;
 pub mod keyfile;
 pub mod model;
 pub mod ssh;
@@ -27,6 +29,7 @@ mod vault;
 pub use backup::BackupPolicy;
 pub use create::{create_database, DEFAULT_GROUPS};
 pub use error::VaultError;
+pub use generator::{generate_password, GeneratorError, PasswordOptions};
 pub use keepass;
 pub use model::{
     parse_reference, title_reference, AttachmentInfo, CustomField, DeleteOutcome, EntryDetail,
