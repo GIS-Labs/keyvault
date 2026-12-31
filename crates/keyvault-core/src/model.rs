@@ -8,7 +8,10 @@
 //!   history (like KeePassXC), and an edit that changes nothing adds no history;
 //! * the history is then trimmed to the database's "max history items / size" settings, with
 //!   KeePassXC's defaults (10 items, 6 MiB) when the file does not set them;
-//! * attachments only the dropped history versions used are removed from the database.
+//! * attachments only the dropped history versions used are removed from the database;
+//! * deleting an entry moves it to the recycle bin (created on first use, like KeePassXC);
+//!   only entries already in the recycle bin, or in a database with the recycle bin turned
+//!   off, are deleted for good.
 //!
 //! Changes stay in memory until [`Vault::save`].
 
@@ -124,6 +127,20 @@ impl fmt::Debug for EntryDetail {
     }
 }
 
+/// What [`Vault::delete_entry`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// Moved to the recycle bin; it can still be restored there (also in KeePassXC).
+    MovedToRecycleBin,
+    /// Removed for good (it was already in the recycle bin, or the bin is turned off).
+    Deleted,
+}
+
+/// Name of a recycle bin keyvault creates (KeePassXC's Chinese UI uses the same name).
+pub const RECYCLE_BIN_NAME: &str = "回收站";
+/// KeePass built-in icon number of the recycle bin ("TrashBin").
+const RECYCLE_BIN_ICON: usize = 43;
+
 /// The editable part of an entry: what the UI sends to [`Vault::add_entry`] and
 /// [`Vault::update_entry`]. Custom fields not listed are removed; attachments are changed
 /// separately ([`Vault::add_attachment`], [`Vault::remove_attachment`]).
@@ -203,6 +220,90 @@ impl Vault {
             .attachment_by_name(name)
             .ok_or_else(|| VaultError::AttachmentNotFound(name.to_string()))?;
         Ok(Zeroizing::new(a.data.get().clone()))
+    }
+
+    /// The recycle bin group, if the database has one.
+    pub fn recycle_bin(&self) -> Option<GroupId> {
+        recycle_bin_id(self.db()).filter(|id| self.db().group(*id).is_some())
+    }
+
+    /// Whether `group` is the recycle bin or inside it.
+    pub fn in_recycle_bin(&self, group: GroupId) -> bool {
+        let Some(bin) = self.recycle_bin() else {
+            return false;
+        };
+        let mut cur = Some(group);
+        while let Some(id) = cur {
+            if id == bin {
+                return true;
+            }
+            cur = self.db().group(id).and_then(|g| g.parent().map(|p| p.id()));
+        }
+        false
+    }
+
+    /// Entries matching `query` in all groups except the recycle bin, in tree order.
+    ///
+    /// The query is split on whitespace; every word must appear (case-insensitive) in the
+    /// title, user name, URL, notes or a tag. Passwords and custom fields are not searched.
+    /// An empty query matches nothing.
+    pub fn search(&self, query: &str) -> Vec<EntrySummary> {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let bin = self.recycle_bin();
+        let mut out = Vec::new();
+        search_group(self.db().root(), bin, &words, &mut out);
+        out
+    }
+
+    /// Delete an entry the way KeePassXC does: move it to the recycle bin (creating the bin
+    /// if needed), or remove it for good when it already is in the bin or the database has
+    /// the recycle bin turned off.
+    pub fn delete_entry(&mut self, id: EntryId) -> Result<DeleteOutcome, VaultError> {
+        let group = self
+            .db()
+            .entry(id)
+            .ok_or(VaultError::EntryNotFound)?
+            .parent()
+            .id();
+        let bin_enabled = self.db().meta.recyclebin_enabled.unwrap_or(true);
+        if !bin_enabled || self.in_recycle_bin(group) {
+            let db = self.db_mut();
+            db.deleted_objects.insert(id.uuid(), Some(Times::now()));
+            db.entry_mut(id).ok_or(VaultError::EntryNotFound)?.remove();
+            return Ok(DeleteOutcome::Deleted);
+        }
+        let bin = match self.recycle_bin() {
+            Some(b) => b,
+            None => self.create_recycle_bin(),
+        };
+        let mut e = self
+            .db_mut()
+            .entry_mut(id)
+            .ok_or(VaultError::EntryNotFound)?;
+        e.move_to(bin).map_err(|_| VaultError::GroupNotFound)?;
+        e.times.location_changed = Some(Times::now());
+        Ok(DeleteOutcome::MovedToRecycleBin)
+    }
+
+    fn create_recycle_bin(&mut self) -> GroupId {
+        let db = self.db_mut();
+        let id = db
+            .root_mut()
+            .add_group()
+            .edit(|g| {
+                g.name = RECYCLE_BIN_NAME.to_string();
+                g.set_icon_builtin(RECYCLE_BIN_ICON);
+                g.enable_autotype = Some(false);
+                g.enable_searching = Some(false);
+            })
+            .id();
+        db.meta.recyclebin_enabled = Some(true);
+        db.meta.recyclebin_uuid = Some(id.uuid());
+        db.meta.recyclebin_changed = Some(Times::now());
+        id
     }
 
     /// Add a subgroup to `parent`.
@@ -321,6 +422,37 @@ fn group_node(g: GroupRef<'_>, bin: Option<GroupId>) -> GroupNode {
         entry_count: g.entry_ids().count(),
         is_recycle_bin: Some(g.id()) == bin,
         children: g.groups().map(|c| group_node(c, bin)).collect(),
+    }
+}
+
+fn search_group(
+    g: GroupRef<'_>,
+    bin: Option<GroupId>,
+    words: &[String],
+    out: &mut Vec<EntrySummary>,
+) {
+    if Some(g.id()) == bin {
+        return;
+    }
+    for e in g.entries() {
+        let hay = [
+            text(&e, fields::TITLE),
+            text(&e, fields::USERNAME),
+            text(&e, fields::URL),
+            text(&e, fields::NOTES),
+            e.tags.join(" "),
+        ]
+        .join(
+            "
+",
+        )
+        .to_lowercase();
+        if words.iter().all(|w| hay.contains(w.as_str())) {
+            out.push(summary(&e, g.id()));
+        }
+    }
+    for c in g.groups() {
+        search_group(c, bin, words, out);
     }
 }
 

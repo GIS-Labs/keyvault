@@ -23,7 +23,8 @@ pub use backup::BackupPolicy;
 pub use error::VaultError;
 pub use keepass;
 pub use model::{
-    AttachmentInfo, CustomField, EntryDetail, EntryDraft, EntryId, EntrySummary, GroupId, GroupNode,
+    AttachmentInfo, CustomField, DeleteOutcome, EntryDetail, EntryDraft, EntryId, EntrySummary,
+    GroupId, GroupNode,
 };
 pub use vault::{make_key, DiskState, SaveReport, Vault};
 

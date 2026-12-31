@@ -4,7 +4,9 @@ use std::path::Path;
 
 use keyvault_core::keepass::config::{DatabaseConfig, KdfConfig};
 use keyvault_core::keepass::Database;
-use keyvault_core::{make_key, CustomField, EntryDraft, EntryId, GroupId, Vault, VaultError};
+use keyvault_core::{
+    make_key, CustomField, DeleteOutcome, EntryDraft, EntryId, GroupId, Vault, VaultError,
+};
 use zeroize::Zeroizing;
 
 const PW: &str = "测试-主密码";
@@ -241,4 +243,80 @@ fn history_is_trimmed_by_size_and_defaults_to_ten_items() {
     assert!(with_blob <= 2, "{with_blob} versions with a blob kept");
     // Attachments: current + at most two in history.
     assert!(v.db().num_attachments() <= 3);
+}
+
+#[test]
+fn delete_moves_to_recycle_bin_then_deletes_for_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = new_vault(dir.path());
+    let (g, id) = add(&mut v, "GitHub");
+    assert_eq!(v.recycle_bin(), None);
+
+    // First delete: the bin is created and the entry moved there, unchanged.
+    let before = v.entry(id).unwrap();
+    assert_eq!(
+        v.delete_entry(id).unwrap(),
+        DeleteOutcome::MovedToRecycleBin
+    );
+    let bin = v.recycle_bin().expect("recycle bin created");
+    let tree = v.group_tree();
+    let bin_node = tree.children.iter().find(|c| c.id == bin).unwrap();
+    assert!(bin_node.is_recycle_bin);
+    assert_eq!(bin_node.name, "回收站");
+    assert!(v.entries_in(g).unwrap().is_empty());
+    let moved = v.entry(id).unwrap();
+    assert_eq!(moved.group, bin);
+    assert_eq!(moved.custom_fields, before.custom_fields);
+    assert_eq!(moved.history_len, before.history_len);
+    assert!(v.in_recycle_bin(bin));
+    assert!(!v.in_recycle_bin(g));
+
+    // The bin survives a save/reopen and deleted entries are not found by search.
+    v.save().unwrap();
+    let mut v = reopen(&v);
+    assert_eq!(v.recycle_bin(), Some(bin));
+    assert!(v.search("GitHub").is_empty());
+
+    // Second delete (already in the bin): removed for good, recorded as deleted object.
+    assert_eq!(v.delete_entry(id).unwrap(), DeleteOutcome::Deleted);
+    assert!(matches!(v.entry(id), Err(VaultError::EntryNotFound)));
+    assert!(v.db().deleted_objects.contains_key(&id.uuid()));
+    v.save().unwrap();
+    let v = reopen(&v);
+    assert!(matches!(v.entry(id), Err(VaultError::EntryNotFound)));
+}
+
+#[test]
+fn delete_without_recycle_bin_deletes_for_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = new_vault(dir.path());
+    v.db_mut().meta.recyclebin_enabled = Some(false);
+    let (_, id) = add(&mut v, "GitHub");
+    assert_eq!(v.delete_entry(id).unwrap(), DeleteOutcome::Deleted);
+    assert_eq!(v.recycle_bin(), None);
+}
+
+#[test]
+fn search_matches_all_words_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = new_vault(dir.path());
+    let (g, gh) = add(&mut v, "GitHub 令牌");
+    let mut d = draft("企业邮箱", "pw");
+    d.username = "zhou@example.invalid".into();
+    d.url = "https://mail.example.invalid".into();
+    d.notes = "周末备份".into();
+    d.tags = vec!["mail".into()];
+    let mail = v.add_entry(g, &d).unwrap();
+
+    let ids = |q: &str| v.search(q).into_iter().map(|s| s.id).collect::<Vec<_>>();
+    assert_eq!(ids("github"), vec![gh]);
+    assert_eq!(ids("GIS-BOT 令牌"), vec![gh]);
+    assert_eq!(ids("备份"), vec![mail]);
+    assert_eq!(ids("MAIL"), vec![mail]);
+    assert_eq!(ids("example.invalid zhou"), vec![mail]);
+    // Passwords and custom fields are not searched; empty query matches nothing.
+    assert!(ids("ghp_secret").is_empty());
+    assert!(ids("v1").is_empty());
+    assert!(ids("   ").is_empty());
+    assert_eq!(v.search("github")[0].group, g);
 }
