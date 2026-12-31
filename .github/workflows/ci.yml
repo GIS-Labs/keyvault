@@ -34,6 +34,9 @@ jobs:
       - name: cargo test
         run: cargo test --locked --workspace
 
+      - name: cargo build
+        run: cargo build --locked --workspace
+
   interop:
     # Regression test: keyvault-core <-> latest official KeePassXC release, 8 crypto
     # combinations x 3 rounds of alternating saves. Must pass before any keepass-rs upgrade.
