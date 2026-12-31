@@ -14,12 +14,14 @@
 //!   history like KeePassXC ([`model`]).
 
 pub mod backup;
+pub mod create;
 mod error;
 pub mod keyfile;
 pub mod model;
 mod vault;
 
 pub use backup::BackupPolicy;
+pub use create::{create_database, DEFAULT_GROUPS};
 pub use error::VaultError;
 pub use keepass;
 pub use model::{

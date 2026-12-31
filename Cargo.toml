@@ -11,6 +11,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 anyhow = "1"
+argon2 = { package = "rust-argon2", version = "3" }
 # Pinned exactly: keepass-rs is 0.x and its API changes between minor releases.
 # Every upgrade must pass the KeePassXC round-trip test (crates/kdbx-interop).
 keepass = { version = "=0.18.14", features = ["save_kdbx4"] }
