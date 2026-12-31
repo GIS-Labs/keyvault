@@ -19,12 +19,20 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use chrono::NaiveDateTime;
-use keepass::db::{fields, Entry, EntryRef, GroupRef, History, MemoryProtection, Times, Value};
+use keepass::db::{
+    fields, CustomDataItem, CustomDataValue, Entry, EntryRef, GroupRef, History, MemoryProtection,
+    Times, Value,
+};
 pub use keepass::db::{EntryId, GroupId};
 use keepass::Database;
 use zeroize::Zeroizing;
 
 use crate::{Vault, VaultError};
+
+/// Entry custom-data key under which keyvault records which template an entry was made from
+/// (`git-token`, `server`, `website`, `ssh-key`). KDBX 4 entry custom data is kept by KeePassXC
+/// and not shown among the fields there.
+pub const TEMPLATE_KEY: &str = "KeyVault.Template";
 
 /// KeePassXC's default for "maximum history items" when the file does not set it.
 pub const DEFAULT_HISTORY_MAX_ITEMS: usize = 10;
@@ -51,6 +59,8 @@ pub struct EntrySummary {
     pub username: String,
     pub url: String,
     pub modified: Option<NaiveDateTime>,
+    /// Expiry time (UTC), if the entry expires.
+    pub expires: Option<NaiveDateTime>,
 }
 
 /// A custom (non-standard) string field.
@@ -109,8 +119,10 @@ pub struct EntryDetail {
     pub history_len: usize,
     pub created: Option<NaiveDateTime>,
     pub modified: Option<NaiveDateTime>,
-    /// Expiry time, if the entry expires.
+    /// Expiry time (UTC), if the entry expires.
     pub expires: Option<NaiveDateTime>,
+    /// Template marker ([`TEMPLATE_KEY`]), if the entry was made from a template.
+    pub template: Option<String>,
 }
 
 impl fmt::Debug for EntryDetail {
@@ -153,6 +165,10 @@ pub struct EntryDraft {
     pub notes: String,
     pub tags: Vec<String>,
     pub custom_fields: Vec<CustomField>,
+    /// Expiry time (UTC); `None` = never expires.
+    pub expires: Option<NaiveDateTime>,
+    /// Template marker ([`TEMPLATE_KEY`]); `None` removes it.
+    pub template: Option<String>,
 }
 
 impl fmt::Debug for EntryDraft {
@@ -176,6 +192,8 @@ impl From<&EntryDetail> for EntryDraft {
             notes: d.notes.clone(),
             tags: d.tags.clone(),
             custom_fields: d.custom_fields.clone(),
+            expires: d.expires,
+            template: d.template.clone(),
         }
     }
 }
@@ -342,6 +360,8 @@ impl Vault {
             .edit(|e| {
                 e.fields = fields;
                 e.tags = draft.tags.clone();
+                set_expiry(&mut e.times, draft.expires);
+                set_template(&mut e.custom_data, draft.template.as_deref());
             })
             .id();
         Ok(id)
@@ -352,7 +372,11 @@ impl Vault {
     pub fn update_entry(&mut self, id: EntryId, draft: &EntryDraft) -> Result<bool, VaultError> {
         let fields = draft_fields(self.db(), draft)?;
         let e = self.db().entry(id).ok_or(VaultError::EntryNotFound)?;
-        if e.fields == fields && e.tags == draft.tags {
+        if e.fields == fields
+            && e.tags == draft.tags
+            && expiry(&e.times) == draft.expires
+            && template(&e) == draft.template
+        {
             return Ok(false);
         }
         self.db_mut()
@@ -361,6 +385,8 @@ impl Vault {
             .edit_tracking(|e| {
                 e.fields = fields;
                 e.tags = draft.tags.clone();
+                set_expiry(&mut e.times, draft.expires);
+                set_template(&mut e.custom_data, draft.template.as_deref());
                 e.times.last_modification = Some(Times::now());
             });
         trim_history(self.db_mut(), id);
@@ -465,6 +491,7 @@ fn summary(e: &EntryRef<'_>, group: GroupId) -> EntrySummary {
         username: text(e, fields::USERNAME),
         url: text(e, fields::URL),
         modified: e.times.last_modification,
+        expires: expiry(&e.times),
     }
 }
 
@@ -503,8 +530,70 @@ fn detail(e: &EntryRef<'_>) -> EntryDetail {
         history_len: e.history.as_ref().map_or(0, |h| h.get_entries().len()),
         created: e.times.creation,
         modified: e.times.last_modification,
-        expires: e.times.expires.unwrap_or(false).then_some(e.times.expiry),
+        expires: expiry(&e.times),
+        template: template(e),
     }
+}
+
+fn expiry(t: &Times) -> Option<NaiveDateTime> {
+    t.expires.unwrap_or(false).then_some(t.expiry)
+}
+
+fn set_expiry(t: &mut Times, when: Option<NaiveDateTime>) {
+    match when {
+        Some(when) => {
+            t.expires = Some(true);
+            t.expiry = when;
+        }
+        // Keep the stored time, like KeePassXC does when "expires" is unticked.
+        None => t.expires = Some(false),
+    }
+}
+
+fn template(e: &Entry) -> Option<String> {
+    match e.custom_data.get(TEMPLATE_KEY)?.value.as_ref()? {
+        CustomDataValue::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+pub(crate) fn set_template(data: &mut HashMap<String, CustomDataItem>, value: Option<&str>) {
+    match value {
+        Some(v) => {
+            let same = data.get(TEMPLATE_KEY).and_then(|i| i.value.as_ref())
+                == Some(&CustomDataValue::String(v.to_string()));
+            if !same {
+                data.insert(
+                    TEMPLATE_KEY.to_string(),
+                    CustomDataItem {
+                        value: Some(CustomDataValue::String(v.to_string())),
+                        last_modification_time: Some(Times::now()),
+                    },
+                );
+            }
+        }
+        None => {
+            data.remove(TEMPLATE_KEY);
+        }
+    }
+}
+
+/// A KeePass field reference to another entry's title (`{REF:T@I:<uuid>}`). KeePassXC shows
+/// the referenced entry's title in place of it.
+pub fn title_reference(id: EntryId) -> String {
+    format!("{{REF:T@I:{}}}", hex::encode_upper(id.uuid().as_bytes()))
+}
+
+/// The entry a `{REF:<field>@I:<uuid>}` value points to.
+pub fn parse_reference(value: &str) -> Option<EntryId> {
+    let v = value.trim();
+    let inner = v.strip_prefix("{REF:")?.strip_suffix('}')?;
+    let (_, rest) = inner.split_once('@')?;
+    let hex_id = rest
+        .strip_prefix("I:")
+        .or_else(|| rest.strip_prefix("i:"))?;
+    let bytes: [u8; 16] = hex::decode(hex_id).ok()?.try_into().ok()?;
+    Some(EntryId::from_uuid(uuid::Uuid::from_bytes(bytes)))
 }
 
 fn non_empty(s: &str, what: &str) -> Result<String, VaultError> {
@@ -517,7 +606,7 @@ fn non_empty(s: &str, what: &str) -> Result<String, VaultError> {
 
 /// The complete field map for a draft. The five standard fields are always present (as KeePass
 /// writes them) and protected according to the database's memory-protection settings.
-fn draft_fields(
+pub(crate) fn draft_fields(
     db: &Database,
     draft: &EntryDraft,
 ) -> Result<HashMap<String, Value<String>>, VaultError> {

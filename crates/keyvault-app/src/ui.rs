@@ -16,7 +16,10 @@ use keyvault_core::{DeleteOutcome, DiskState, EntryId, GroupId, VaultError, WRIT
 use slint::{Color, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
-use crate::session::{join_tags, EditTarget, SaveOutcome, Session};
+use crate::session::{
+    format_expiry_date, join_tags, AgentReport, EditTarget, EntryKind, Expiry, SaveOutcome,
+    Session, Template, FIELD_HOST, FIELD_PORT, FIELD_SSH_KEY,
+};
 use crate::{AppWindow, AttachmentItem, EditField, EntryItem, FieldItem, GroupItem, HistoryItem};
 
 const MASK: &str = "••••••••";
@@ -38,6 +41,8 @@ struct State {
     reveal_password: bool,
     revealed_fields: HashSet<usize>,
     confirm: Option<Confirm>,
+    /// Entry behind each item of the editor's SSH key drop-down (`None` = no key).
+    ssh_choice_ids: Vec<Option<EntryId>>,
 }
 
 type Shared = Rc<RefCell<State>>;
@@ -96,10 +101,21 @@ impl App {
     pub fn unlock_now(&self, password: &str, keyfile: Option<&Path>) -> Result<(), VaultError> {
         let path = PathBuf::from(self.ui.get_db_path().as_str());
         let s = Session::unlock(&path, password, keyfile)?;
+        self.open_session(s);
+        Ok(())
+    }
+
+    /// Redraw the editor's field lists from the session (the screenshot tool fills template
+    /// fields through callbacks, which do not redraw while the user types).
+    pub fn refresh_editor(&self) {
+        refresh_edit_fields(&self.ui, &self.state.borrow());
+    }
+
+    /// Show an already unlocked session (the screenshot tool uses this with a fake agent).
+    pub fn open_session(&self, s: Session) {
         self.state.borrow_mut().session = Some(s);
         self.ui.set_unlock_password(SharedString::new());
         show_main(&self.ui, &self.state);
-        Ok(())
     }
 
     /// Whether [`App::run`] colours the title bar (on by default; the screenshot tool turns it
@@ -132,6 +148,10 @@ impl App {
             });
         }
         slint::run_event_loop()?;
+        // Quitting: take the keys this session added out of the SSH agent.
+        if let Some(s) = self.state.borrow_mut().session.as_mut() {
+            s.unload_agent_keys();
+        }
         self.ui.hide()
     }
 }
@@ -269,7 +289,13 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
             // Key derivation takes a moment: run it off the UI thread and poll for the result.
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
-                let r = Session::unlock(Path::new(&path), &password, keyfile.as_deref());
+                let r = Session::unlock(Path::new(&path), &password, keyfile.as_deref()).map(
+                    |mut s| {
+                        // Keys marked "add when the database is opened" go to the SSH agent.
+                        let report = s.load_agent_keys();
+                        (s, report)
+                    },
+                );
                 let _ = tx.send(r);
             });
             let ui_w = ui.as_weak();
@@ -281,10 +307,11 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
                 let Some(ui) = ui_w.upgrade() else { return };
                 ui.set_unlocking(false);
                 match r {
-                    Ok(s) => {
+                    Ok((s, report)) => {
                         state.borrow_mut().session = Some(s);
                         ui.set_unlock_password(SharedString::new());
                         show_main(&ui, &state);
+                        ui.set_status(unlock_status(&state.borrow(), &report).into());
                     }
                     Err(e) => ui.set_unlock_error(e.to_string().into()),
                 }
@@ -510,16 +537,157 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
     {
         let ui_w = ui.as_weak();
         let state = state.clone();
-        ui.on_new_entry(move || {
+        ui.on_new_from(move |kind| {
             let ui = ui_w.unwrap();
             let mut st = state.borrow_mut();
-            if let Some(s) = st.session.as_mut() {
-                if let Err(e) = s.begin_new() {
-                    ui.set_status(e.to_string().into());
+            let Some(s) = st.session.as_mut() else { return };
+            if s.editor().is_some() {
+                ui.set_status("请先保存或取消正在编辑的条目".into());
+                return;
+            }
+            if kind == 4 {
+                if let Some(r) = s.read_only_reason() {
+                    ui.set_status(r.into());
                     return;
                 }
+                ui.set_ssh_title("SSH 密钥".into());
+                ui.set_ssh_comment(default_key_comment().into());
+                ui.set_ssh_add_at_open(true);
+                ui.set_ssh_error(SharedString::new());
+                ui.set_ssh_open(true);
+                return;
             }
-            load_editor(&ui, &st);
+            let r = match kind {
+                1 => s.begin_new_template(Template::Website),
+                2 => s.begin_new_template(Template::GitToken),
+                3 => s.begin_new_template(Template::Server),
+                _ => s.begin_new(),
+            };
+            if let Err(e) = r {
+                ui.set_status(e.to_string().into());
+                return;
+            }
+            load_editor(&ui, &mut st);
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let state = state.clone();
+        ui.on_ssh_create(move || {
+            let ui = ui_w.unwrap();
+            let mut st = state.borrow_mut();
+            let Some(s) = st.session.as_mut() else { return };
+            let r = s.create_ssh_key(
+                &ui.get_ssh_title(),
+                &ui.get_ssh_comment(),
+                ui.get_ssh_add_at_open(),
+            );
+            let created = match r {
+                Ok(c) => c,
+                Err(e) => {
+                    ui.set_ssh_error(e.to_string().into());
+                    return;
+                }
+            };
+            ui.set_ssh_open(false);
+            let mut parts = vec!["已新建 SSH 密钥".to_string()];
+            match copy_to_clipboard(&created.public_openssh) {
+                Ok(()) => parts.push("公钥已复制到剪贴板".into()),
+                Err(e) => parts.push(format!("公钥没能复制：{e}")),
+            }
+            match &created.agent {
+                Some(Ok(())) => parts.push("已加入 SSH 代理（ssh-add -l 可以看到）".into()),
+                Some(Err(e)) => parts.push(e.to_string()),
+                None => {}
+            }
+            if created.save == SaveOutcome::Saved {
+                ui.set_status(parts.join("；").into());
+            } else {
+                report_save(&ui, &created.save);
+            }
+            reset_reveal(&mut st);
+            refresh_lists(&ui, &mut st);
+            refresh_detail(&ui, &st);
+            refresh_banner(&ui, &st);
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_copy_text(move |text| {
+            let ui = ui_w.unwrap();
+            match copy_to_clipboard(&text) {
+                Ok(()) => ui.set_status("已复制到剪贴板".into()),
+                Err(e) => ui.set_status(format!("复制失败：{e}").into()),
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let state = state.clone();
+        ui.on_agent_add(move || {
+            let ui = ui_w.unwrap();
+            let mut st = state.borrow_mut();
+            let Some(s) = st.session.as_mut() else { return };
+            let Some(id) = s.selected() else { return };
+            match s.add_to_agent(id) {
+                Ok(()) => ui.set_status("已加入 SSH 代理".into()),
+                Err(e) => ui.set_status(e.to_string().into()),
+            }
+            refresh_detail(&ui, &st);
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let state = state.clone();
+        ui.on_agent_remove(move || {
+            let ui = ui_w.unwrap();
+            let mut st = state.borrow_mut();
+            let Some(s) = st.session.as_mut() else { return };
+            let Some(id) = s.selected() else { return };
+            match s.remove_from_agent(id) {
+                Ok(()) => ui.set_status("已从 SSH 代理移出".into()),
+                Err(e) => ui.set_status(e.to_string().into()),
+            }
+            refresh_detail(&ui, &st);
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let state = state.clone();
+        ui.on_set_add_at_open(move |on| {
+            let ui = ui_w.unwrap();
+            let mut st = state.borrow_mut();
+            let Some(s) = st.session.as_mut() else { return };
+            let Some(id) = s.selected() else { return };
+            match s.set_add_at_open(id, on) {
+                Ok(outcome) => report_save(&ui, &outcome),
+                Err(e) => ui.set_status(e.to_string().into()),
+            }
+            refresh_detail(&ui, &st);
+            refresh_banner(&ui, &st);
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_e_primary_edited(move |key, value| {
+            if let Some(e) = state
+                .borrow_mut()
+                .session
+                .as_mut()
+                .and_then(Session::editor_mut)
+            {
+                e.set_custom(&key, &value);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_e_ssh_selected(move |i| {
+            let mut st = state.borrow_mut();
+            let id = st.ssh_choice_ids.get(i as usize).copied().flatten();
+            if let Some(e) = st.session.as_mut().and_then(Session::editor_mut) {
+                e.set_ssh_key_link(id);
+            }
         });
     }
     {
@@ -535,7 +703,7 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
                 }
             }
             reset_reveal(&mut st);
-            load_editor(&ui, &st);
+            load_editor(&ui, &mut st);
         });
     }
     {
@@ -568,6 +736,10 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
                 ed.set_url(&ui.get_e_url());
                 ed.set_notes(&ui.get_e_notes());
                 ed.set_tags(&ui.get_e_tags());
+                if let Err(e) = ed.set_expiry_text(&ui.get_e_expiry()) {
+                    ui.set_e_error(e.into());
+                    return;
+                }
             }
             match s.commit_edit() {
                 Ok(outcome) => {
@@ -770,6 +942,9 @@ fn wire(ui: &AppWindow, state: &Shared, unlock_timer: &Rc<Timer>) {
                 ui.set_status("还有没保存的修改：请先重新加载或覆盖保存，再锁定".into());
                 return;
             }
+            if let Some(s) = st.session.as_mut() {
+                s.unload_agent_keys();
+            }
             *st = State::default();
             close_editor(&ui);
             clear_main(&ui);
@@ -851,6 +1026,7 @@ fn refresh_lists(ui: &AppWindow, st: &mut State) {
             path: r.group_path.clone().into(),
             initial: initial(&r.title).into(),
             accent: accent(&r.title),
+            warn: r.expiry.warn(),
         })
         .collect();
     ui.set_entries(ModelRc::new(VecModel::from(items)));
@@ -890,32 +1066,69 @@ fn refresh_detail(ui: &AppWindow, st: &State) {
     ui.set_d_tags(join_tags(&d.tags).into());
     ui.set_d_created(fmt_time(d.created).into());
     ui.set_d_modified(fmt_time(d.modified).into());
-    ui.set_d_expires(
-        d.expires
-            .map(|t| fmt_time(Some(t)))
-            .unwrap_or_default()
-            .into(),
-    );
+    ui.set_d_expires(format_expiry_date(d.expires).into());
     ui.set_d_in_bin(s.vault().in_recycle_bin(d.group));
-    let fields: Vec<FieldItem> = d
-        .custom_fields
-        .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            let revealed = !f.protected || st.revealed_fields.contains(&i);
-            FieldItem {
-                key: f.key.clone().into(),
-                value: if revealed || f.value.is_empty() {
-                    f.value.as_str().into()
-                } else {
-                    MASK.into()
-                },
-                protected: f.protected,
-                revealed,
+    let kind = EntryKind::of(&d);
+    ui.set_d_kind(kind_code(kind));
+    ui.set_d_password_label(password_label(kind).into());
+    let expiry = Expiry::of(d.expires, keyvault_core::keepass::db::Times::now());
+    ui.set_d_expiry_warn(expiry.warn());
+    ui.set_d_expiry_text(expiry.text().into());
+    let mut primary = Vec::new();
+    let mut rest = Vec::new();
+    for (i, f) in d.custom_fields.iter().enumerate() {
+        let revealed = !f.protected || st.revealed_fields.contains(&i);
+        let value: SharedString = if f.key == FIELD_SSH_KEY && kind.is_primary_field(&f.key) {
+            // A linked SSH key entry: show its title instead of the reference.
+            s.resolve_link(&f.value)
+                .unwrap_or_else(|| f.value.to_string())
+                .into()
+        } else if revealed || f.value.is_empty() {
+            f.value.as_str().into()
+        } else {
+            MASK.into()
+        };
+        let item = FieldItem {
+            index: i as i32,
+            key: f.key.clone().into(),
+            value,
+            protected: f.protected,
+            revealed,
+        };
+        if kind.is_primary_field(&f.key) {
+            primary.push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    // In the template's order (主机, 端口, SSH 密钥), not sorted by name.
+    if let EntryKind::Template(t) = kind {
+        let pos = |k: &str| t.fields().iter().position(|(f, _)| *f == k);
+        primary.sort_by_key(|f| pos(f.key.as_str()));
+    }
+    ui.set_d_primary(ModelRc::new(VecModel::from(primary)));
+    ui.set_d_fields(ModelRc::new(VecModel::from(rest)));
+    ui.set_d_ssh_command(ssh_command(kind, &d).into());
+    if kind == EntryKind::SshKey {
+        match s.vault().ssh_public_info(d.id) {
+            Ok(info) => {
+                ui.set_d_ssh_public(info.public_openssh.into());
+                ui.set_d_ssh_fingerprint(info.fingerprint.into());
+                ui.set_d_ssh_error(SharedString::new());
             }
-        })
-        .collect();
-    ui.set_d_fields(ModelRc::new(VecModel::from(fields)));
+            Err(e) => {
+                ui.set_d_ssh_public(SharedString::new());
+                ui.set_d_ssh_fingerprint(SharedString::new());
+                ui.set_d_ssh_error(e.to_string().into());
+            }
+        }
+        ui.set_d_ssh_in_agent(s.in_agent(d.id));
+        ui.set_d_ssh_add_at_open(
+            s.vault()
+                .ssh_settings(d.id)
+                .is_ok_and(|x| x.allow_use && x.add_at_open),
+        );
+    }
     let atts: Vec<AttachmentItem> = d
         .attachments
         .iter()
@@ -938,11 +1151,39 @@ fn refresh_detail(ui: &AppWindow, st: &State) {
 }
 
 /// Fill the edit form from the session's editor.
-fn load_editor(ui: &AppWindow, st: &State) {
-    let Some(ed) = st.session.as_ref().and_then(Session::editor) else {
+fn load_editor(ui: &AppWindow, st: &mut State) {
+    let Some(s) = st.session.as_ref() else { return };
+    let Some(ed) = s.editor() else {
         return;
     };
     let d = ed.draft();
+    let is_ssh =
+        matches!(ed.target(), EditTarget::Existing(id) if s.vault().ssh_settings(id).is_ok());
+    let kind = if is_ssh {
+        EntryKind::SshKey
+    } else {
+        ed.template().map_or(EntryKind::Plain, EntryKind::Template)
+    };
+    ui.set_e_kind(kind_code(kind));
+    ui.set_e_password_label(password_label(kind).into());
+    ui.set_e_expiry(ed.expiry_text().into());
+    // SSH key drop-down for server entries: "不使用" first, then every SSH key entry.
+    let link = ed.ssh_key_link();
+    let mut ids = vec![None];
+    let mut names: Vec<SharedString> = vec!["不使用 SSH 密钥".into()];
+    for (id, title) in s.ssh_key_choices() {
+        ids.push(Some(id));
+        names.push(if title.is_empty() {
+            "（无标题）".into()
+        } else {
+            title.into()
+        });
+    }
+    let current = link
+        .and_then(|l| ids.iter().position(|i| *i == Some(l)))
+        .unwrap_or(0);
+    ui.set_e_ssh_choices(ModelRc::new(VecModel::from(names)));
+    ui.set_e_ssh_choice(current as i32);
     ui.set_e_is_new(matches!(ed.target(), EditTarget::New(_)));
     ui.set_e_title(d.title.clone().into());
     ui.set_e_username(d.username.clone().into());
@@ -954,29 +1195,50 @@ fn load_editor(ui: &AppWindow, st: &State) {
     ui.set_e_advanced_open(false);
     refresh_edit_fields(ui, st);
     ui.set_editing(true);
+    st.ssh_choice_ids = ids;
 }
 
 fn refresh_edit_fields(ui: &AppWindow, st: &State) {
     let Some(ed) = st.session.as_ref().and_then(Session::editor) else {
         return;
     };
+    // Template fields are edited in the main form, the others under "advanced". The server's
+    // SSH key link has its own drop-down.
     let items: Vec<EditField> = ed
         .draft()
         .custom_fields
         .iter()
-        .map(|f| EditField {
+        .enumerate()
+        .filter(|(_, f)| !ed.is_primary_field(&f.key))
+        .map(|(i, f)| EditField {
+            index: i as i32,
             key: f.key.clone().into(),
             value: f.value.as_str().into(),
             protected: f.protected,
         })
         .collect();
     ui.set_e_fields(ModelRc::new(VecModel::from(items)));
+    let primary: Vec<EditField> = ed
+        .template()
+        .map(|t| t.fields())
+        .unwrap_or_default()
+        .iter()
+        .filter(|(k, _)| *k != FIELD_SSH_KEY)
+        .map(|(k, _)| EditField {
+            index: -1,
+            key: (*k).into(),
+            value: ed.custom(k).into(),
+            protected: false,
+        })
+        .collect();
+    ui.set_e_primary(ModelRc::new(VecModel::from(primary)));
 }
 
 fn close_editor(ui: &AppWindow) {
     ui.set_editing(false);
     ui.set_e_password(SharedString::new());
     ui.set_e_fields(ModelRc::default());
+    ui.set_e_primary(ModelRc::default());
     ui.set_e_error(SharedString::new());
 }
 
@@ -1008,6 +1270,111 @@ fn report_save(ui: &AppWindow, outcome: &SaveOutcome) {
         SaveOutcome::Failed(e) => format!("保存失败：{e}"),
     };
     ui.set_status(msg.into());
+}
+
+/// Status line after unlocking: what the SSH agent did and which entries expire soon.
+fn unlock_status(st: &State, report: &AgentReport) -> String {
+    let mut parts = Vec::new();
+    if !report.is_empty() {
+        parts.push(report.summary("加入"));
+    }
+    if let Some(s) = st.session.as_ref() {
+        let expiring = s.expiring_entries();
+        if let Some((_, title, x)) = expiring.first() {
+            let name = if title.is_empty() {
+                "（无标题）"
+            } else {
+                title
+            };
+            parts.push(if expiring.len() == 1 {
+                format!("「{name}」{}", x.text())
+            } else {
+                format!(
+                    "{} 个条目快过期或已过期（如「{name}」{}）",
+                    expiring.len(),
+                    x.text()
+                )
+            });
+        }
+    }
+    parts.join("；")
+}
+
+/// `d-kind` / `e-kind` in app.slint.
+fn kind_code(k: EntryKind) -> i32 {
+    match k {
+        EntryKind::Plain => 0,
+        EntryKind::Template(Template::Website) => 1,
+        EntryKind::Template(Template::GitToken) => 2,
+        EntryKind::Template(Template::Server) => 3,
+        EntryKind::SshKey => 4,
+    }
+}
+
+fn password_label(k: EntryKind) -> &'static str {
+    match k {
+        EntryKind::Template(Template::GitToken) => "令牌",
+        EntryKind::SshKey => "私钥口令",
+        _ => "密码",
+    }
+}
+
+/// `ssh -p 2222 user@host` for server entries with a host (port 22 is left out).
+fn ssh_command(k: EntryKind, d: &keyvault_core::EntryDetail) -> String {
+    if k != EntryKind::Template(Template::Server) {
+        return String::new();
+    }
+    let field = |key: &str| {
+        d.custom_fields
+            .iter()
+            .find(|f| f.key == key)
+            .map(|f| f.value.trim().to_string())
+            .unwrap_or_default()
+    };
+    let host = field(FIELD_HOST);
+    if host.is_empty() {
+        return String::new();
+    }
+    let port = field(FIELD_PORT);
+    let port = if port.is_empty() || port == "22" {
+        String::new()
+    } else {
+        format!("-p {port} ")
+    };
+    let user = d.username.trim();
+    if user.is_empty() {
+        format!("ssh {port}{host}")
+    } else {
+        format!("ssh {port}{user}@{host}")
+    }
+}
+
+/// `USERNAME@computername`, a default comment for a new key.
+fn default_key_comment() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+    match (user.is_empty(), host.is_empty()) {
+        (false, false) => format!("{user}@{}", host.to_lowercase()),
+        (false, true) => user,
+        _ => "keyvault".into(),
+    }
+}
+
+/// Put non-secret text (a public key, a command) on the clipboard.
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    // Another program may hold the clipboard for a moment: retry briefly.
+    let mut last = String::new();
+    for _ in 0..10 {
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())) {
+            Ok(()) => return Ok(()),
+            Err(arboard::Error::ClipboardOccupied) => {
+                last = "剪贴板正被其他程序占用，请稍后再试".into();
+            }
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(last)
 }
 
 fn initial(title: &str) -> String {

@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use keyvault_app::session::Session;
 use keyvault_app::{snapshot, App, AppWindow};
+use keyvault_core::agent::{AgentError, Constraints, Identity, KeyAgent};
 use keyvault_core::keepass::config::{DatabaseConfig, KdfConfig};
 use keyvault_core::keepass::Database;
 use keyvault_core::{make_key, CustomField, EntryDraft, Vault};
@@ -27,6 +29,7 @@ fn entry(title: &str, user: &str, url: &str, notes: &str, fields: Vec<CustomFiel
         notes: notes.into(),
         tags: vec![],
         custom_fields: fields,
+        ..EntryDraft::default()
     }
 }
 
@@ -111,6 +114,33 @@ fn external_edit(path: &Path) {
     let root = v.group_tree().id;
     v.add_group(root, "KeePassXC 新建的分组").unwrap();
     v.save().unwrap();
+}
+
+/// Stands in for the SSH agent so the screenshots never touch the user's real agent.
+struct ScreenshotAgent;
+
+impl KeyAgent for ScreenshotAgent {
+    fn add(
+        &self,
+        _: &keyvault_core::ssh_key::PrivateKey,
+        _: &str,
+        _: Constraints,
+    ) -> Result<(), AgentError> {
+        Ok(())
+    }
+    fn remove(&self, _: &keyvault_core::ssh_key::PublicKey) -> Result<(), AgentError> {
+        Ok(())
+    }
+    fn list(&self) -> Result<Vec<Identity>, AgentError> {
+        Ok(vec![])
+    }
+}
+
+/// The local date `days` from today, as typed in the expiry field.
+fn date_in(days: i64) -> String {
+    (chrono::Local::now() + chrono::Duration::days(days))
+        .format("%Y-%m-%d")
+        .to_string()
 }
 
 type Step = Box<dyn Fn(&App, &AppWindow, &Path)>;
@@ -247,6 +277,7 @@ fn main() {
     } else {
         let db2 = db.clone();
         let db3 = db.clone();
+        let db4 = db.clone();
         vec![
             wait(),
             frame("titlebar-unlock.png"),
@@ -308,6 +339,49 @@ fn main() {
                 ui.invoke_select_group(5); // 回收站 (after 个人 and the new group)
             }),
             shot("10-recycle-bin.png"),
+            // ---- Templates and SSH keys (a fake agent; the real one is left alone) ----
+            Box::new(move |app, ui, _| {
+                ui.invoke_lock();
+                let v = Vault::open(&db4, Some(PW), None).unwrap();
+                app.open_session(Session::with_agent(v, Box::new(ScreenshotAgent)));
+                ui.invoke_select_group(1); // 工作
+                ui.set_chooser_open(true);
+            }),
+            shot("11-new-chooser.png"),
+            Box::new(|_, ui, _| {
+                ui.set_chooser_open(false);
+                ui.invoke_new_from(4);
+                ui.set_ssh_title("GitHub SSH".into());
+                ui.set_ssh_comment("zhou@example".into());
+            }),
+            shot("12-new-ssh-key.png"),
+            Box::new(|_, ui, _| ui.invoke_ssh_create()),
+            shot("13-ssh-key.png"),
+            Box::new(|app, ui, _| {
+                ui.invoke_new_from(2);
+                ui.set_e_title("Gitee 令牌".into());
+                ui.set_e_username("gis-bot".into());
+                ui.set_e_password("gitee_example_not_real".into());
+                ui.invoke_e_primary_edited("平台".into(), "Gitee".into());
+                ui.invoke_e_primary_edited("权限范围".into(), "projects, pull_requests".into());
+                ui.set_e_expiry(date_in(12).into());
+                app.refresh_editor();
+            }),
+            shot("14-git-token-edit.png"),
+            Box::new(|_, ui, _| ui.invoke_save_edit()),
+            shot("15-git-token.png"),
+            Box::new(|app, ui, _| {
+                ui.invoke_new_from(3);
+                ui.set_e_title("生产服务器（新）".into());
+                ui.invoke_e_primary_edited("主机".into(), "10.0.0.5".into());
+                ui.invoke_e_primary_edited("端口".into(), "2222".into());
+                ui.set_e_ssh_choice(1);
+                ui.invoke_e_ssh_selected(1);
+                app.refresh_editor();
+            }),
+            shot("16-server-edit.png"),
+            Box::new(|_, ui, _| ui.invoke_save_edit()),
+            shot("17-server.png"),
         ]
     };
 

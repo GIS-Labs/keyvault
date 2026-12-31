@@ -209,6 +209,158 @@ fn keepassxc_database_survives_ui_edits() {
     assert_eq!(rows[0].title, "KeePassXC 加的");
 }
 
+/// An SSH agent that is never running.
+struct NoAgent;
+
+impl keyvault_core::agent::KeyAgent for NoAgent {
+    fn add(
+        &self,
+        _: &keyvault_core::ssh_key::PrivateKey,
+        _: &str,
+        _: keyvault_core::agent::Constraints,
+    ) -> Result<(), keyvault_core::agent::AgentError> {
+        Err(keyvault_core::agent::AgentError::NotRunning)
+    }
+    fn remove(
+        &self,
+        _: &keyvault_core::ssh_key::PublicKey,
+    ) -> Result<(), keyvault_core::agent::AgentError> {
+        Err(keyvault_core::agent::AgentError::NotRunning)
+    }
+    fn list(
+        &self,
+    ) -> Result<Vec<keyvault_core::agent::Identity>, keyvault_core::agent::AgentError> {
+        Err(keyvault_core::agent::AgentError::NotRunning)
+    }
+}
+
+/// SSH key, Git token and server entries made by keyvault: KeePassXC reads the key, its
+/// `KeeAgent.settings` (byte for byte what KeePassXC writes), the template fields and the
+/// expiry; after KeePassXC saves (and edits one of them), keyvault still sees the key, the
+/// template markers and the expiry.
+#[test]
+fn ssh_key_and_template_entries_survive_keepassxc() {
+    let Some(cli) = cli() else {
+        eprintln!("KPXC_CLI not set: skipping the KeePassXC acceptance check");
+        return;
+    };
+    use keyvault_app::session::{
+        format_expiry_date, EntryKind, Template, FIELD_HOST, FIELD_SCOPES,
+    };
+    use keyvault_core::ssh::{KeeAgentSettings, KEEAGENT_SETTINGS, PRIVATE_KEY_NAME};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ssh.kdbx");
+    let dbs = db.to_string_lossy().into_owned();
+    // No agent here (the real one is tested in tests/agent.rs): the key is still created and
+    // saved, and the user's agent is left alone.
+    let mut s = Session::with_agent(
+        keyvault_core::create_database(&db, PW, None).unwrap(),
+        Box::new(NoAgent),
+    );
+    let key = s
+        .create_ssh_key("GitHub SSH", "test@keyvault", true)
+        .unwrap();
+    assert_eq!(key.save, SaveOutcome::Saved);
+
+    s.begin_new_template(Template::GitToken).unwrap();
+    let ed = s.editor_mut().unwrap();
+    ed.set_title("GitHub 令牌");
+    ed.set_password("ghp_example_not_real");
+    ed.set_custom(FIELD_SCOPES, "repo");
+    ed.set_expiry_text("2027-03-31").unwrap();
+    assert_eq!(s.commit_edit().unwrap(), SaveOutcome::Saved);
+    let token = s.selected().unwrap();
+
+    s.begin_new_template(Template::Server).unwrap();
+    let ed = s.editor_mut().unwrap();
+    ed.set_title("生产服务器");
+    ed.set_custom(FIELD_HOST, "10.0.0.5");
+    ed.set_ssh_key_link(Some(key.entry));
+    assert_eq!(s.commit_edit().unwrap(), SaveOutcome::Saved);
+    let server = s.selected().unwrap();
+    let pem = s
+        .vault()
+        .attachment_data(key.entry, PRIVATE_KEY_NAME)
+        .unwrap();
+    drop(s);
+
+    let open = |cmd: &str, extra: &[&str]| {
+        let mut args = vec![cmd, "-q", dbs.as_str()];
+        args.extend_from_slice(extra);
+        run(&cli, &args, &format!("{PW}\n"))
+    };
+    let tree = open("ls", &["-R", "-f"]);
+    for path in [
+        "SSH 密钥/GitHub SSH",
+        "Git/GitHub 令牌",
+        "服务器/生产服务器",
+    ] {
+        assert!(tree.lines().any(|l| l.trim() == path), "{path}:\n{tree}");
+    }
+    // Exported to files (stdout turns LF into CRLF on Windows), compared byte for byte.
+    let export = |entry: &str, name: &str| {
+        let out = dir.path().join(format!("export-{name}"));
+        open("attachment-export", &[entry, name, &out.to_string_lossy()]);
+        std::fs::read(&out).unwrap()
+    };
+    assert_eq!(export("SSH 密钥/GitHub SSH", PRIVATE_KEY_NAME), *pem);
+    assert_eq!(
+        export("SSH 密钥/GitHub SSH", KEEAGENT_SETTINGS),
+        KeeAgentSettings::for_attachment(PRIVATE_KEY_NAME, true)
+            .to_xml()
+            .into_bytes()
+    );
+    assert_eq!(
+        export("SSH 密钥/GitHub SSH", "id_ed25519.pub"),
+        format!("{}\n", key.public_openssh).into_bytes()
+    );
+    let attr = |entry: &str, a: &str| open("show", &["-s", "-a", a, entry]).trim().to_string();
+    assert_eq!(attr("Git/GitHub 令牌", "Password"), "ghp_example_not_real");
+    assert_eq!(attr("Git/GitHub 令牌", "权限范围"), "repo");
+    assert_eq!(attr("服务器/生产服务器", "主机"), "10.0.0.5");
+    // KeePassXC resolves the field reference to the key entry's title.
+    let shown = open("show", &["-a", "SSH 密钥", "服务器/生产服务器"]);
+    assert_eq!(
+        shown.trim(),
+        "GitHub SSH",
+        "reference not resolved: {shown}"
+    );
+    let xml = open("export", &[]);
+    assert!(
+        xml.contains("<Key>KeyVault.Template</Key>"),
+        "template marker missing"
+    );
+    assert!(xml.contains("<Expires>True</Expires>"), "expiry missing");
+
+    // KeePassXC edits the token entry and saves; keyvault reads everything back.
+    open(
+        "edit",
+        &["-t", "GitHub 令牌（KeePassXC 改过）", "Git/GitHub 令牌"],
+    );
+    let s = Session::unlock(&db, PW, None).unwrap();
+    let v = s.vault();
+    let keys = v.ssh_keys();
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].settings.as_ref().unwrap().add_at_open);
+    assert_eq!(
+        v.ssh_public_info(key.entry).unwrap().public_openssh,
+        key.public_openssh
+    );
+    let t = v.entry(token).unwrap();
+    assert_eq!(t.title, "GitHub 令牌（KeePassXC 改过）");
+    assert_eq!(EntryKind::of(&t), EntryKind::Template(Template::GitToken));
+    assert_eq!(format_expiry_date(t.expires), "2027-03-31");
+    let srv = v.entry(server).unwrap();
+    assert_eq!(EntryKind::of(&srv), EntryKind::Template(Template::Server));
+    let link = srv
+        .custom_fields
+        .iter()
+        .find(|f| f.key == "SSH 密钥")
+        .unwrap();
+    assert_eq!(s.resolve_link(&link.value).as_deref(), Some("GitHub SSH"));
+}
+
 /// A database made with "新建数据库" (default settings: KDBX 4, AES-256, Argon2id) opens in
 /// KeePassXC, with a password and with password + generated key file, and KeePassXC's save of
 /// it opens in keyvault again.
