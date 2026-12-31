@@ -10,7 +10,7 @@
 
 - [x] 数据层（`crates/keyvault-core`）
 - [x] 界面（`crates/keyvault-app`，第 2 阶段）
-- [ ] 模板和 SSH
+- [x] 模板和 SSH（第 3 阶段）
 - [ ] 安全基础
 - [ ] 打包
 
@@ -25,7 +25,7 @@
 - 窗口图标和解锁页用 `crates/keyvault-app/assets/` 里的 Logo（盾牌加锁孔）；`keyvault.ico`（16–256 px）留给打包时做 exe 图标，用 `cargo run -p keyvault-app --example make_icons` 从 SVG 重新生成。
 - Windows 11 上标题栏颜色和界面背景一致（系统标题栏，只改颜色）；Windows 10 保持系统默认样式。
 - KDBX 3.1 的库（keepassxc-cli 和较老版本 KeePassXC 写出的格式）只能查看：keepass-rs 不能把 3.1 升级保存。界面会提示先在 KeePassXC 里把格式改为 KDBX 4。
-- 还没有：复制到剪贴板、自动锁定、密码生成器（第 4 阶段）；SSH 和模板（第 3 阶段）；附件的添加、删除和导出。
+- 还没有：复制密码到剪贴板、自动锁定、密码生成器（第 4 阶段）；附件的添加、删除和导出。
 
 运行：`cargo run --release -p keyvault-app`（可执行文件名 `keyvault.exe`，可以把数据库路径作为参数传入）。CI 每次构建都上传 `keyvault-windows-x64` 产物。
 
@@ -34,6 +34,22 @@
 ```powershell
 cargo run -p keyvault-app --example screenshots -- $env:TEMP\keyvault-shots
 ```
+
+## 模板和 SSH（第 3 阶段）
+
+- 点条目列表上方的「+」先选类型：SSH 密钥、Git 令牌、服务器账号、网站账号、空白条目。当前分组是根分组或回收站时，模板条目放进同名分组（「SSH 密钥」「Git」「服务器」「网站」），否则放在当前分组。
+- **一步新建 SSH 密钥**：填标题和注释，点「生成」。keyvault 用 `ssh-key` 库生成 ed25519 密钥，写进新条目，保存后加入 Windows 的 SSH 代理，并把公钥复制到剪贴板。条目里的内容和 KeePassXC「SSH 代理」页生成的一样：
+  - 附件 `id_ed25519`（OpenSSH 私钥，受保护）、`id_ed25519.pub`（公钥）；
+  - 附件 `KeeAgent.settings`，字节和 KeePassXC 写出的完全一致，KeePassXC 打开同一个库能直接识别、加载这个密钥。
+- SSH 密钥条目的详情里显示公钥和指纹，可以复制公钥、手动加入或移出代理，勾选「解锁时自动加入 SSH 代理」。
+- **解锁时加入、锁定时移除**：解锁后，设了「解锁时加入」的密钥（KeePassXC 里的同名选项）自动加入代理，回收站里的不加；锁定或退出 keyvault 时，移除本次加入的、设了「关闭时移除」的密钥。有口令的私钥用条目的密码解开（和 KeePassXC 一样）；KeeAgent 设置里的「使用前确认」「限时」会按约束传给代理。
+- **代理服务没运行**：Windows 的「OpenSSH Authentication Agent」服务没启动时，条目照常保存，界面提示怎么启动（以管理员身份运行 `Set-Service ssh-agent -StartupType Automatic; Start-Service ssh-agent`）。keyvault 自己不会启动或修改系统服务。
+- **Git 令牌**：平台、令牌（存在密码字段，KeePassXC 里就是密码）、权限范围、过期日期。过期日期用 KDBX 自带的过期时间，KeePassXC 也会显示；30 天内过期或已过期的条目在列表里有时钟图标，详情里有「N 天后过期」提示，解锁时状态栏也会提醒。
+- **服务器账号**：主机、端口、用户名、密码，可以从下拉框关联一个 SSH 密钥条目。关联存成 KeePass 字段引用（`{REF:T@I:…}`），KeePassXC 显示为那个条目的标题。详情里给出可以复制的 `ssh` 连接命令。
+- **网站账号**：网址、用户名、密码。
+- 模板类型记在条目的 CustomData（`KeyVault.Template`）里；KeePassXC 保存时会保留它，不显示在字段列表中。模板字段是普通的自定义字段，KeePassXC 里照常能看到和编辑。
+
+注意：Windows 的 SSH 代理会把加入的密钥持久保存（加密存在当前用户的注册表里），重启后还在。keyvault 正常锁定或退出时会移除它们；如果 keyvault 被强制结束，可以用 `ssh-add -d` 或 `ssh-add -D` 手动移除。
 
 ## 数据层做了什么
 
@@ -69,6 +85,17 @@ cargo run --release -p kdbx-interop -- $env:TEMP\kdbx-interop 3
 ```powershell
 cargo test -p keyvault-app --test keepassxc   # 没设 KPXC_CLI 时自动跳过
 ```
+
+其中也包括 SSH 密钥和模板条目：KeePassXC 导出的私钥、公钥、`KeeAgent.settings` 和 keyvault 写入的逐字节一致，字段引用被解析成密钥条目的标题；KeePassXC 改过并保存后，keyvault 仍能读出密钥、模板类型和过期日期。
+
+和真实 Windows SSH 代理的端到端测试（会往你的代理里临时加一把测试密钥再移除，所以默认跳过；需要代理服务在运行）：
+
+```powershell
+$env:KEYVAULT_AGENT_TEST = "1"
+cargo test -p keyvault-app --test agent -- --nocapture
+```
+
+它检查：新建的密钥 `ssh-add -l` 能看到，代理能用它签名（`ssh-keygen -Y sign` / `verify`，等同于 SSH 登录时的签名），锁定后移除，再解锁又自动加入。
 
 往返测试覆盖 AES-256 / ChaCha20 × Argon2d / Argon2id × 主密码 / 主密码+密钥文件，共 8 种组合，每种 3 轮“KeePassXC 改并保存 → keyvault 读、校验、改、保存 → KeePassXC 读并校验”。CI 每次都对最新官方 KeePassXC 跑一遍。
 
